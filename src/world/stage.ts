@@ -1,0 +1,292 @@
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import type { Viewport } from './viewport';
+
+const COMPOSITE_VERT = /* glsl */`
+varying vec2 vUv;
+void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
+
+// One pass puts everything together so virtual and real share the same "camera":
+// live video (+ inpainted patches where real objects got up) → 3D scene (tone-mapped) →
+// your hands in front (occlusion) → sensor grain + vignette over all of it.
+const COMPOSITE_FRAG = /* glsl */`
+uniform sampler2D tScene; uniform sampler2D tBg; uniform sampler2D tPatch; uniform sampler2D tOcc;
+uniform vec2 uRawA; uniform vec2 uRawB; uniform float uHasBg; uniform float uShowScene;
+uniform float uTime; uniform float uGrain; uniform vec2 uRes; uniform float uExposure;
+uniform float uSlow; uniform float uFlash;
+varying vec2 vUv;
+vec3 neutral(vec3 color){
+  const float startCompression = 0.8 - 0.04; const float desaturation = 0.15;
+  float x = min(color.r, min(color.g, color.b));
+  float offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
+  color -= offset;
+  float peak = max(color.r, max(color.g, color.b));
+  if (peak < startCompression) return color;
+  const float d = 1.0 - startCompression;
+  float newPeak = 1.0 - d * d / (peak + d - startCompression);
+  color *= newPeak / peak;
+  float g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
+  return mix(color, vec3(newPeak), g);
+}
+vec3 toSRGB(vec3 c){ c = clamp(c, 0.0, 1.0); return mix(c * 12.92, 1.055 * pow(c, vec3(1.0/2.4)) - 0.055, step(0.0031308, c)); }
+float hash(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+void main(){
+  vec2 raw = vec2(uRawA.x + uRawB.x * vUv.x, uRawA.y + uRawB.y * (1.0 - vUv.y));
+  vec2 tuv = vec2(raw.x, 1.0 - raw.y);
+  vec3 bg = vec3(0.92, 0.9, 0.84);
+  if (uHasBg > 0.5) {
+    bg = texture2D(tBg, tuv).rgb;
+    vec4 pt = texture2D(tPatch, tuv); // premultiplied: no dark fringes where it fades out
+    bg = bg * (1.0 - pt.a) + pt.rgb;
+    if (uSlow > 0.01) {
+      // bullet time: lens fringing on the real world
+      vec2 off = (tuv - 0.5) * 0.012 * uSlow;
+      vec4 pr = texture2D(tPatch, tuv + off), pb = texture2D(tPatch, tuv - off);
+      bg.r = texture2D(tBg, tuv + off).r * (1.0 - pr.a) + pr.r;
+      bg.b = texture2D(tBg, tuv - off).b * (1.0 - pb.a) + pb.b;
+    }
+  }
+  vec3 col = bg;
+  if (uShowScene > 0.5) {
+    vec4 s = texture2D(tScene, vUv);
+    vec3 lin = s.a > 0.0001 ? s.rgb / s.a : vec3(0.0);
+    vec3 mapped = toSRGB(neutral(lin * uExposure));
+    float occ = texture2D(tOcc, vUv).r;
+    float a = clamp(s.a, 0.0, 1.0) * (1.0 - occ);
+    col = mix(bg, mapped, a);
+  }
+  float n = hash(vUv * uRes + fract(uTime * 7.13) * 91.7) - 0.5;
+  col += n * uGrain;
+  if (uSlow > 0.01) {
+    float l = dot(col, vec3(0.299, 0.587, 0.114));
+    col = mix(col, vec3(l) * vec3(1.02, 1.0, 1.06), uSlow * 0.5);
+    col = (col - 0.5) * (1.0 + 0.18 * uSlow) + 0.5;
+  }
+  vec2 q = vUv - 0.5;
+  col *= 1.0 - dot(q, q) * (0.22 + 0.9 * uSlow);
+  col += uFlash;
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+/**
+ * Three.js stage. The camera looks straight ahead so the z = 0 plane maps linearly to the
+ * screen; the floor height (`floorY`) is calibrated from where real objects stood.
+ */
+export class Stage {
+  readonly renderer: THREE.WebGLRenderer;
+  readonly scene = new THREE.Scene();
+  readonly camera: THREE.PerspectiveCamera;
+  readonly sun: THREE.DirectionalLight;
+  readonly hemi: THREE.HemisphereLight;
+  readonly halfH = 3.2;
+  halfW = 5.7;
+  readonly halfDepth = 2.2;
+  floorY = 0;
+  readonly floor: THREE.Mesh;
+  private ray = new THREE.Raycaster();
+  private plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+  private v = new THREE.Vector3();
+  width = 1; height = 1;
+
+  private rt: THREE.WebGLRenderTarget;
+  private compScene = new THREE.Scene();
+  private compCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  private comp: THREE.ShaderMaterial;
+  private bgTex: THREE.Texture | null = null;
+  readonly patchCanvas = document.createElement('canvas');
+  readonly patchTex: THREE.CanvasTexture;
+  readonly occCanvas = document.createElement('canvas');
+  readonly occTex: THREE.CanvasTexture;
+  private pmrem: THREE.PMREMGenerator;
+  private envRT: THREE.WebGLRenderTarget | null = null;
+  private envCanvas = document.createElement('canvas');
+  private lightCanvas = document.createElement('canvas');
+  private envT = 0;
+  /** Exposure tracks the camera's brightness so virtual objects sit in the same light. */
+  exposure = 1;
+
+  constructor(readonly canvas: HTMLCanvasElement) {
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(2, window.devicePixelRatio));
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.toneMapping = THREE.NoToneMapping;
+
+    const fov = 40;
+    const dist = this.halfH / Math.tan(THREE.MathUtils.degToRad(fov / 2));
+    const camY = 0.74 * this.halfH;
+    this.camera = new THREE.PerspectiveCamera(fov, 16 / 9, 0.1, 100);
+    this.camera.position.set(0, camY, dist);
+    this.camera.lookAt(0, camY, 0);
+
+    this.pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = this.pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environmentIntensity = 0.6;
+
+    this.hemi = new THREE.HemisphereLight(0xfffaf0, 0x8a7a6a, 0.5);
+    this.scene.add(this.hemi);
+    this.sun = new THREE.DirectionalLight(0xffffff, 1.8);
+    this.sun.position.set(2.5, 9, 6);
+    this.sun.castShadow = true;
+    this.sun.shadow.mapSize.set(2048, 2048);
+    const sc = this.sun.shadow.camera;
+    sc.left = -9; sc.right = 9; sc.top = 9; sc.bottom = -9; sc.near = 1; sc.far = 30;
+    this.sun.shadow.radius = 8;
+    this.sun.shadow.bias = -0.0004;
+    this.sun.shadow.normalBias = 0.02;
+    this.scene.add(this.sun, this.sun.target);
+
+    this.floor = new THREE.Mesh(new THREE.PlaneGeometry(60, 30), new THREE.ShadowMaterial({ opacity: 0.38 }));
+    this.floor.rotation.x = -Math.PI / 2;
+    this.floor.receiveShadow = true;
+    this.scene.add(this.floor);
+
+    this.rt = new THREE.WebGLRenderTarget(4, 4, { samples: 4, type: THREE.HalfFloatType });
+    this.patchCanvas.width = 4; this.patchCanvas.height = 4;
+    this.patchTex = new THREE.CanvasTexture(this.patchCanvas);
+    this.occCanvas.width = 4; this.occCanvas.height = 4;
+    this.occTex = new THREE.CanvasTexture(this.occCanvas);
+    this.comp = new THREE.ShaderMaterial({
+      vertexShader: COMPOSITE_VERT, fragmentShader: COMPOSITE_FRAG, depthTest: false, depthWrite: false,
+      uniforms: {
+        tScene: { value: this.rt.texture }, tBg: { value: null }, tPatch: { value: this.patchTex }, tOcc: { value: this.occTex },
+        uRawA: { value: new THREE.Vector2() }, uRawB: { value: new THREE.Vector2(1, 1) }, uHasBg: { value: 0 }, uShowScene: { value: 1 },
+        uTime: { value: 0 }, uGrain: { value: 0.035 }, uRes: { value: new THREE.Vector2(1, 1) }, uExposure: { value: 1 },
+        uSlow: { value: 0 }, uFlash: { value: 0 },
+      },
+    });
+    const tri = new THREE.BufferGeometry();
+    tri.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3));
+    tri.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 2, 0, 0, 2], 2));
+    const quad = new THREE.Mesh(tri, this.comp);
+    quad.frustumCulled = false;
+    this.compScene.add(quad);
+    this.envCanvas.width = 128; this.envCanvas.height = 64;
+    this.lightCanvas.width = 16; this.lightCanvas.height = 9;
+  }
+
+  /** Camera (or demo) frame as the background; patches live in the same raw pixel space. */
+  setSource(el: HTMLVideoElement | HTMLCanvasElement, w: number, h: number) {
+    this.bgTex?.dispose();
+    this.bgTex = el instanceof HTMLVideoElement ? new THREE.VideoTexture(el) : new THREE.CanvasTexture(el);
+    this.bgTex.colorSpace = THREE.NoColorSpace; // composite works in display (sRGB) space
+    this.bgTex.minFilter = THREE.LinearFilter;
+    this.bgTex.generateMipmaps = false;
+    this.comp.uniforms.tBg.value = this.bgTex;
+    this.comp.uniforms.uHasBg.value = 1;
+    this.patchCanvas.width = w; this.patchCanvas.height = h;
+    this.patchTex.dispose();
+    this.patchTex.premultiplyAlpha = true;
+    this.patchTex.needsUpdate = true;
+  }
+
+  /** Background canvas sources need re-uploading when they change. */
+  markBgDirty() { if (this.bgTex && !(this.bgTex instanceof THREE.VideoTexture)) this.bgTex.needsUpdate = true; }
+
+  resize(w: number, h: number, vp?: Viewport) {
+    this.width = w; this.height = h;
+    this.renderer.setSize(w, h, false);
+    const pr = this.renderer.getPixelRatio();
+    this.rt.setSize(Math.round(w * pr), Math.round(h * pr));
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.halfW = this.halfH * this.camera.aspect;
+    this.comp.uniforms.uRes.value.set(w * pr, h * pr);
+    this.occCanvas.width = Math.max(4, Math.round(w / 4)); this.occCanvas.height = Math.max(4, Math.round(h / 4));
+    if (vp) {
+      const s = vp.scale;
+      this.comp.uniforms.uRawA.value.set(1 + vp.ox / (vp.vw * s), -vp.oy / (vp.vh * s));
+      this.comp.uniforms.uRawB.value.set(-w / (vp.vw * s), h / (vp.vh * s));
+    }
+  }
+
+  setFloor(y: number) {
+    this.floorY = y;
+    this.floor.position.y = y;
+  }
+
+  /**
+   * Light from the camera: hemisphere colours from the top/bottom of the frame, exposure
+   * from its brightness, and (every couple of seconds) a blurred environment map built from
+   * the frame so glossy creatures reflect the real room.
+   */
+  updateLighting(src: CanvasImageSource, dt: number) {
+    const g = this.lightCanvas.getContext('2d', { willReadFrequently: true })!;
+    g.drawImage(src, 0, 0, 16, 9);
+    const d = g.getImageData(0, 0, 16, 9).data;
+    const avg = (y0: number, y1: number) => {
+      let r = 0, gg = 0, b = 0, n = 0;
+      for (let y = y0; y < y1; y++) for (let x = 0; x < 16; x++) { const i = (y * 16 + x) * 4; r += d[i]; gg += d[i + 1]; b += d[i + 2]; n++; }
+      return new THREE.Color().setRGB(r / n / 255, gg / n / 255, b / n / 255, THREE.SRGBColorSpace);
+    };
+    const top = avg(0, 4), bottom = avg(5, 9);
+    const lum = (c: THREE.Color) => 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    const k = 1 - Math.exp(-2 * dt);
+    this.hemi.color.lerp(top.clone().multiplyScalar(1 / Math.max(0.05, lum(top)) * 0.9), k);
+    this.hemi.groundColor.lerp(bottom.clone().multiplyScalar(1 / Math.max(0.05, lum(bottom)) * 0.6), k);
+    const sceneLum = (lum(top) + lum(bottom)) / 2;
+    const targetExp = THREE.MathUtils.clamp(0.55 + sceneLum * 1.6, 0.6, 1.35);
+    this.exposure += (targetExp - this.exposure) * k;
+    this.comp.uniforms.uExposure.value = this.exposure;
+    this.sun.color.lerp(top.clone().lerp(new THREE.Color(1, 1, 1), 0.6), k);
+
+    this.envT -= dt;
+    if (this.envT <= 0) {
+      this.envT = 2.5;
+      const e = this.envCanvas.getContext('2d')!;
+      e.filter = 'blur(4px)';
+      // front half: what the camera sees (mirrored, it is behind the viewer of a mirror);
+      // back half: the same, flipped, so there are no black reflections.
+      e.save(); e.scale(-1, 1); e.drawImage(src, -64, 0, 64, 64); e.restore();
+      e.drawImage(src, 64, 0, 64, 64);
+      e.filter = 'none';
+      const tex = new THREE.CanvasTexture(this.envCanvas);
+      tex.mapping = THREE.EquirectangularReflectionMapping;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      const rt = this.pmrem.fromEquirectangular(tex);
+      tex.dispose();
+      this.envRT?.dispose();
+      this.envRT = rt;
+      this.scene.environment = rt.texture;
+    }
+  }
+
+  /** Display px → point on the plane z = planeZ. */
+  screenToWorld(px: number, py: number, planeZ = 0, out = new THREE.Vector3()): THREE.Vector3 {
+    const ndc = new THREE.Vector2((px / this.width) * 2 - 1, -(py / this.height) * 2 + 1);
+    this.ray.setFromCamera(ndc, this.camera);
+    this.plane.constant = -planeZ;
+    this.ray.ray.intersectPlane(this.plane, out);
+    return out;
+  }
+
+  worldToScreen(p: THREE.Vector3): { x: number; y: number } {
+    this.v.copy(p).project(this.camera);
+    return { x: (this.v.x * 0.5 + 0.5) * this.width, y: (-this.v.y * 0.5 + 0.5) * this.height };
+  }
+
+  unitsPerPx(z = 0): number {
+    const d = this.camera.position.z - z;
+    const h = 2 * d * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
+    return h / this.height;
+  }
+
+  /** Bullet-time look (0..1) and a white impact flash (0..1). */
+  setFx(slow: number, flash: number) {
+    this.comp.uniforms.uSlow.value = slow;
+    this.comp.uniforms.uFlash.value = flash;
+  }
+
+  render(time: number, showScene = true) {
+    this.comp.uniforms.uTime.value = time;
+    this.comp.uniforms.uShowScene.value = showScene ? 1 : 0;
+    if (showScene) {
+      this.renderer.setRenderTarget(this.rt);
+      this.renderer.setClearColor(0x000000, 0);
+      this.renderer.clear();
+      this.renderer.render(this.scene, this.camera);
+    }
+    this.renderer.setRenderTarget(null);
+    this.renderer.render(this.compScene, this.compCam);
+  }
+}
