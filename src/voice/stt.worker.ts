@@ -44,9 +44,25 @@ self.onmessage = async (e: MessageEvent) => {
       if (!ready) throw new Error('not initialised');
       const { model, processor, tokenizer } = await ready;
       const inputs = await processor(m.audio as Float32Array);
-      const out = await model.generate({ ...inputs, max_new_tokens: 64, language: m.language, task: 'transcribe' });
+      let language = m.language === 'auto' ? m.fallback : m.language;
+      if (m.language === 'auto') {
+        // Whisper's own language guess, limited to the two we care about: one decoder step after
+        // <|startoftranscript|>, compare the <|fa|> and <|en|> logits.
+        try {
+          const T = await import('@huggingface/transformers');
+          const gc = model.generation_config;
+          const sot = BigInt(gc.decoder_start_token_id);
+          const dec = new T.Tensor('int64', BigInt64Array.from([sot]), [1, 1]);
+          const o = await model({ ...inputs, decoder_input_ids: dec });
+          const lg = o.logits.data as Float32Array;
+          const V = o.logits.dims[o.logits.dims.length - 1];
+          const at = (tok: string) => lg[(lg.length / V - 1) * V + gc.lang_to_id[tok]];
+          language = at('<|fa|>') > at('<|en|>') ? 'persian' : 'english';
+        } catch { /* keep the fallback */ }
+      }
+      const out = await model.generate({ ...inputs, max_new_tokens: 64, language, task: 'transcribe' });
       const text = String(tokenizer.batch_decode(out, { skip_special_tokens: true })[0] ?? '').trim();
-      post({ id: m.id, text });
+      post({ id: m.id, text, lang: language === 'persian' ? 'fa' : 'en' });
     }
   } catch (err) {
     post({ id: m.id, error: String((err as Error)?.message ?? err) });

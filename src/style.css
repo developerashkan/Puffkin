@@ -125,6 +125,9 @@ kbd { font: 600 11px var(--font); opacity: .55; margin-inline-start: 6px; }
 }
 .talk-btn.on { background: var(--brand-pink); color: #fff; box-shadow: 0 0 0 calc(4px + var(--level, 0) * 40px) rgba(255, 77, 139, .25), var(--shadow); }
 #ui[data-mode="body"] .talk-btn { display: none; }
+.talk-btn { flex-wrap: wrap; }
+.voice-status { position: absolute; top: 100%; inset-inline-start: 8px; margin-top: 6px; white-space: nowrap; font: 500 12px var(--font); color: var(--ink); background: var(--canvas); border-radius: var(--r-pill); padding: 3px 10px; box-shadow: var(--shadow); }
+.voice-status[data-ok="false"] { color: #b4321f; }
 
 /* toast */
 .toast {

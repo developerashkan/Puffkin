@@ -52,6 +52,15 @@ const STR = {
   thinking: { en: 'They are thinking…', fa: 'دارند فکر می‌کنند…' },
   llmOffline: { en: 'Start Ollama to talk with them (ollama serve)', fa: 'برای حرف زدن، Ollama را اجرا کن (ollama serve)' },
   voiceMissing: { en: 'Voice model missing: run npm run fetch-voice', fa: 'مدل گفتار نصب نیست: npm run fetch-voice را اجرا کن' },
+  micSilent: { en: 'No sound from the microphone. Check the mic permission / input device.', fa: 'از میکروفون صدایی نیامد. اجازه‌ی میکروفون یا ورودی صدا را چک کن.' },
+  tooShort: { en: 'Hold Talk while you speak.', fa: 'تا وقتی حرف می‌زنی دکمه را نگه دار.' },
+  heardNothing: { en: "Didn't catch that. Try again a bit louder.", fa: 'متوجه نشدم. کمی بلندتر دوباره بگو.' },
+  voiceError: { en: 'Voice error', fa: 'خطای صدا' },
+  sttReady: { en: 'Ears: ready', fa: 'گوش: آماده' },
+  sttLoading: { en: 'Ears: loading…', fa: 'گوش: در حال بارگذاری…' },
+  sttMissing: { en: 'Ears: run npm run fetch-voice', fa: 'گوش: npm run fetch-voice' },
+  brain: { en: 'Brain', fa: 'مغز' },
+  brainOff: { en: 'Brain: start Ollama', fa: 'مغز: Ollama را اجرا کن' },
   noCreature: { en: 'Make a creature first, then talk to it', fa: 'اول یک موجود بساز، بعد با آن حرف بزن' },
 } as const;
 

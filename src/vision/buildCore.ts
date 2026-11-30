@@ -25,7 +25,14 @@ export interface BuildRequest {
   relief?: (nx: number, ny: number) => number;
 }
 
-export interface HoleMap { x0: number; y0: number; w: number; h: number; data: Uint8Array }
+export interface HoleMap {
+  x0: number; y0: number; w: number; h: number; data: Uint8Array;
+  /**
+   * What the real object looked like (16×16 RGB over its bbox, raw px). The app keeps checking the
+   * live video against it: once the real object is moved away, the footprint is dropped at once.
+   */
+  ref?: { x0: number; y0: number; w: number; h: number; rgb: Uint8Array };
+}
 export type BuildPayload =
   | { ok: false; reason: 'too-small' | 'too-big' | 'nothing' }
   | {
@@ -239,7 +246,13 @@ export function buildFromCut(req: BuildRequest): BuildPayload {
       if (conf.data[my * conf.w + mx] > 0.15) hm.data[y * hw + x] = 1;
     }
     hm = dilate(fillHoles(hm), Math.max(2, Math.round((Math.max(cw, ch) * s) / 26)));
-    payload.hole = { x0: hx0, y0: hy0, w: hw, h: hh, data: holeDistances(hm) };
+    const rgb = new Uint8Array(16 * 16 * 3);
+    for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+      const sx = Math.min(FW - 1, Math.floor(x0 + ((x + 0.5) / 16) * cw)), sy = Math.min(FH - 1, Math.floor(y0 + ((y + 0.5) / 16) * ch));
+      const s = (sy * FW + sx) * 4, d = (y * 16 + x) * 3;
+      rgb[d] = frame.data[s]; rgb[d + 1] = frame.data[s + 1]; rgb[d + 2] = frame.data[s + 2];
+    }
+    payload.hole = { x0: hx0, y0: hy0, w: hw, h: hh, data: holeDistances(hm), ref: { x0, y0, w: cw, h: ch, rgb } };
   }
   return payload;
 }

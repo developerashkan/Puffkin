@@ -23,6 +23,7 @@ export class MiniMe {
   private probe = document.createElement('canvas');
   shirtColor = '#38c8ff';
   skinColor = '#f2c9a0';
+  hairColor = '#3a2a20';
   pantsColor = '#3b5b8a';
   private colourT = 0;
   private hasLive = false;
@@ -67,6 +68,7 @@ export class MiniMe {
       };
       this.shirtColor = avg(this.shirtCanvas, 10, 10, 76, 44);
       this.skinColor = avg(this.faceCanvas, 36, 44, 24, 18);
+      this.hairColor = avg(this.faceCanvas, 30, 2, 36, 8);
     }
   }
 
@@ -125,32 +127,70 @@ export class MiniMe {
     shade.addColorStop(0, 'rgba(0,0,0,0.18)'); shade.addColorStop(0.45, 'rgba(255,255,255,0.08)'); shade.addColorStop(1, 'rgba(0,0,0,0.22)');
     g.fillStyle = shade; g.fillRect(-tw / 2, ty, tw, th);
     g.restore();
-    // head (the player's live face, big and round — chibi proportions)
+    // head: the player's face wrapped on a sphere that turns toward where it walks (it looks ahead,
+    // not at you); hair shows on the back of the head as it turns
     const hr = S * 0.25, hy = ty - hr * 0.9;
-    const tilt = walking ? Math.sin(ph) * 0.06 : falling ? Math.sin(cr.t * 14) * 0.2 : 0;
+    const tilt = walking ? Math.sin(ph) * 0.05 : falling ? Math.sin(cr.t * 14) * 0.2 : 0;
+    const yaw = cr.state === 'saved' ? 0 : falling ? Math.sin(cr.t * 9) * 0.5 : walking ? 0.78 + Math.sin(ph * 0.5) * 0.06 : 0.3 + Math.sin(cr.t * 0.7 + cr.id) * 0.25;
     g.save();
     g.translate(0, hy); g.rotate(tilt);
-    g.beginPath(); g.arc(0, 0, hr, 0, Math.PI * 2);
-    g.fillStyle = this.skinColor; g.fill();
-    g.save(); g.clip();
-    if (this.hasLive) {
-      // un-flip so the face isn't mirrored when the critter walks left
-      g.scale(cr.dir, 1);
-      g.drawImage(this.faceCanvas, -hr * 1.05, -hr * 1.08, hr * 2.1, hr * 2.1);
-    } else this.cartoonFace(g, hr, cr, falling);
+    g.scale(cr.dir, 1); // back to screen orientation so the face isn't mirrored; yaw follows the walk
+    this.drawHead(g, hr, yaw * cr.dir, this.hasLive ? this.faceCanvas : this.cartoonCanvas(cr), this.hasLive ? this.hairColor : HAIR[cr.id % HAIR.length], falling);
     g.restore();
-    g.lineWidth = Math.max(1.5, S * 0.012); g.strokeStyle = 'rgba(10,10,10,0.55)';
-    g.beginPath(); g.arc(0, 0, hr, 0, Math.PI * 2); g.stroke();
-    // some wear a cap
-    if (cr.id % 3 === 0) {
-      g.fillStyle = DEFAULT_SHIRTS[(cr.id + 2) % DEFAULT_SHIRTS.length];
-      g.beginPath(); g.arc(0, -hr * 0.25, hr * 0.98, Math.PI * 1.05, Math.PI * 1.95); g.fill();
-      g.fillRect(-hr * 0.1, -hr * 0.45, hr * 1.25, hr * 0.16);
-    }
-    g.restore();
-    g.restore();
+    g.restore();    g.restore();
   }
 
+  private cartoons = new Map<number, HTMLCanvasElement>();
+  /** A cartoon face texture (demo, no camera), drawn once per style. */
+  private cartoonCanvas(cr: Critter) {
+    const key = cr.id % 4;
+    let cv = this.cartoons.get(key);
+    if (!cv) {
+      cv = document.createElement('canvas'); cv.width = cv.height = 96;
+      const g = cv.getContext('2d')!;
+      g.fillStyle = '#f2c9a0'; g.fillRect(0, 0, 96, 96);
+      g.translate(48, 52);
+      this.cartoonFace(g, 40, { ...cr, id: key } as Critter, false);
+      this.cartoons.set(key, cv);
+    }
+    return cv;
+  }
+
+  /** Face texture wrapped on a sphere (vertical strips by longitude), shaded, with hair behind. */
+  private drawHead(g: CanvasRenderingContext2D, r: number, yaw: number, face: CanvasImageSource, hair: string, scared: boolean) {
+    void scared;
+    // back of the head / hair
+    g.beginPath(); g.arc(0, 0, r, 0, Math.PI * 2);
+    g.fillStyle = hair; g.fill();
+    g.save(); g.clip();
+    const L = 1.2; // the face texture spans ±69° of longitude
+    const N = 30;
+    for (let i = 0; i < N; i++) {
+      const l0 = -L + (2 * L * i) / N, l1 = -L + (2 * L * (i + 1)) / N;
+      const a0 = l0 + yaw, a1 = l1 + yaw, am = (a0 + a1) / 2;
+      if (Math.cos(am) <= 0.02) continue; // facing away
+      const x0 = r * Math.sin(Math.max(-Math.PI / 2, a0)), x1 = r * Math.sin(Math.min(Math.PI / 2, a1));
+      if (x1 <= x0) continue;
+      const sx = (i / N) * 96, sw = 96 / N;
+      g.drawImage(face, sx, 0, sw + 0.6, 96, x0, -r * 1.06, x1 - x0 + 0.6, r * 2.12);
+      // light falls off toward the limb of the sphere
+      g.fillStyle = `rgba(20,10,10,${(1 - Math.cos(am)) * 0.45})`;
+      g.fillRect(x0, -r * 1.06, x1 - x0 + 0.6, r * 2.12);
+    }
+    // the ear on the side we see as the head turns
+    const earA = yaw > 0 ? yaw - Math.PI / 2 * 1.02 : yaw + Math.PI / 2 * 1.02;
+    if (Math.cos(earA) > 0.05) {
+      g.fillStyle = this.skinColor;
+      g.beginPath(); g.ellipse(r * Math.sin(earA), r * 0.08, r * 0.13 * Math.cos(earA) + 1, r * 0.22, 0, 0, Math.PI * 2); g.fill();
+    }
+    // sphere shading: top-left light, darker rim
+    const sh = g.createRadialGradient(-r * 0.35, -r * 0.45, r * 0.1, 0, 0, r * 1.05);
+    sh.addColorStop(0, 'rgba(255,255,255,0.22)'); sh.addColorStop(0.55, 'rgba(255,255,255,0)'); sh.addColorStop(1, 'rgba(0,0,0,0.35)');
+    g.fillStyle = sh; g.fillRect(-r, -r, r * 2, r * 2);
+    g.restore();
+    g.lineWidth = Math.max(1.2, r * 0.05); g.strokeStyle = 'rgba(10,10,10,0.45)';
+    g.beginPath(); g.arc(0, 0, r, 0, Math.PI * 2); g.stroke();
+  }
   private cartoonFace(g: CanvasRenderingContext2D, r: number, cr: Critter, scared: boolean) {
     g.fillStyle = HAIR[cr.id % HAIR.length];
     g.beginPath(); g.arc(0, -r * 0.35, r * 1.02, Math.PI, 0); g.fill();

@@ -21,6 +21,8 @@ export interface Hand {
   size: number;
   /** Pinch-point velocity in px/s (smoothed). */
   vel: V2;
+  /** Palm velocity in px/s: the hand's real motion (finger poses changing don't move it). */
+  palmVel: V2;
   age: number;
   lost: number;
 }
@@ -32,7 +34,7 @@ class Slot {
   hand: Hand | null = null;
   candidatePose: Pose = 'none';
   candidateT = 0;
-  history: { t: number; p: V2 }[] = [];
+  history: { t: number; p: V2; palm: V2 }[] = [];
   reset() { this.filters.forEach((f) => f.reset()); this.hand = null; this.history = []; }
 }
 
@@ -92,10 +94,12 @@ export class HandManager {
       else slot.candidateT += dt;
       const stablePose = slot.candidateT >= POSE_DEBOUNCE || !prev ? res.pose : prev.stablePose;
       const pinch = pinchPoint(lm);
-      slot.history.push({ t, p: pinch });
+      const palm = palmCenter(lm);
+      slot.history.push({ t, p: pinch, palm });
       while (slot.history.length > 2 && t - slot.history[0].t > 0.12) slot.history.shift();
       const h0 = slot.history[0];
       const vel = t - h0.t > 1e-3 ? { x: (pinch.x - h0.p.x) / (t - h0.t), y: (pinch.y - h0.p.y) / (t - h0.t) } : { x: 0, y: 0 };
+      const palmVel = t - h0.t > 1e-3 ? { x: (palm.x - h0.palm.x) / (t - h0.t), y: (palm.y - h0.palm.y) / (t - h0.t) } : { x: 0, y: 0 };
       const pinching = res.pinching;
       const hand: Hand = {
         slot: si, lm, pose: res.pose, stablePose,
@@ -103,8 +107,8 @@ export class HandManager {
         pinching,
         justPinched: pinching && !(prev?.pinching ?? false),
         justReleased: !pinching && (prev?.pinching ?? false),
-        pinch, tip: { x: lm[8].x, y: lm[8].y }, aim: pointTarget(lm), palm: palmCenter(lm),
-        size: handSize(lm), vel, age: (prev?.age ?? 0) + dt, lost: 0,
+        pinch, tip: { x: lm[8].x, y: lm[8].y }, aim: pointTarget(lm), palm,
+        size: handSize(lm), vel, palmVel, age: (prev?.age ?? 0) + dt, lost: 0,
       };
       slot.hand = hand;
       this.hands.push(hand);

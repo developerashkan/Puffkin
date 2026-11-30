@@ -51,6 +51,9 @@ export class Society {
   private convoCd = 6;
   lang: 'en' | 'fa' = 'en';
   onSay: (c: Creature, text: string) => void = () => {};
+  /** No system voice for this language: speak in creature babble instead (subtitles show the words). */
+  onBabble: (c: Creature, seconds: number) => void = () => {};
+  private reactCd = new Map<Creature, number>();
 
   constructor(private stage: Stage, private physics: Physics, private llm: Ollama, private voices: Voices) {}
 
@@ -80,15 +83,18 @@ export class Society {
     return w.join(', ');
   }
 
-  private system(c: Creature): ChatMsg {
+  private system(c: Creature, langOverride?: 'en' | 'fa'): ChatMsg {
     const m = this.mind(c);
     const friends = [...this.minds.keys()].filter((x) => x !== c && x.alive && !x.piece).map((x) => `${x.name} (a ${this.mind(x).label})`).join(', ') || 'nobody yet';
-    const lang = this.lang === 'fa' ? 'Persian (Farsi), casual and cute' : 'English, casual and cute';
+    const lang = (langOverride ?? this.lang) === 'fa' ? 'Persian (Farsi), casual and cute' : 'English, casual and cute';
+    const mood = c.mood < -0.5 ? 'You are ANGRY at the human right now (they hit you and you crashed). Complain, grumble, be dramatic.'
+      : c.mood < -0.2 ? 'You are upset and a bit sulky with the human.'
+      : c.mood > 0.4 ? 'You are very happy and grateful toward the human.' : '';
     const h = this.towerHeight();
     return {
       role: 'system',
       content: `You are ${m.name}, a tiny living ${m.label} on a desk. A human breathed life into you not long ago. ` +
-        `Personality: ${this.describe(m.traits)}. Friends here: ${friends}. ` +
+        `Personality: ${this.describe(m.traits)}. ${mood} Friends here: ${friends}. ` +
         (h > 0 ? `You and your friends are building a ${this.pattern} that is ${h} bricks tall. ` : '') +
         (this.events.length ? `Recent events: ${this.events.join('; ')}. ` : '') +
         `Always answer in ${lang}. Say ONE short spoken sentence (at most 14 words). No emojis, no stage directions, no quotation marks.`,
@@ -98,10 +104,12 @@ export class Society {
   // ---------------- talking ----------------
 
   /** The human spoke to a creature. */
-  async userSaid(text: string, c: Creature) {
+  async userSaid(text: string, c: Creature, lang?: 'en' | 'fa') {
     const m = this.mind(c);
     m.memory.push({ role: 'user', content: `The human says: ${text}` });
-    const reply = await this.llm.chat([this.system(c), ...m.memory.slice(-8)]);
+    // answer in the language the human just spoke
+    const l = lang ?? (/[\u0600-\u06FF]/.test(text) ? 'fa' : 'en');
+    const reply = await this.llm.chat([this.system(c, l), ...m.memory.slice(-8)]);
     if (!reply || !c.alive) return;
     m.memory.push({ role: 'assistant', content: reply });
     await this.say(c, reply);
@@ -114,7 +122,21 @@ export class Society {
     c.talk(dur);
     this.onSay(c, text);
     if (this.voices.canSpeak(text)) await this.voices.speak(text, this.mind(c).voice, () => c.talk(0.3));
-    else await new Promise((r) => setTimeout(r, dur * 1000));
+    else { this.onBabble(c, dur); await new Promise((r) => setTimeout(r, dur * 1000)); }
+  }
+
+  /** A spontaneous line when something happens to it (hit and crashed, or helped up). */
+  async react(c: Creature, what: 'hurt' | 'helped') {
+    if (!this.llm.available || (this.reactCd.get(c) ?? 0) > performance.now() || this.bubbles.some((b) => b.c === c)) return;
+    this.reactCd.set(c, performance.now() + 7000);
+    const m = this.mind(c);
+    const ask = what === 'hurt'
+      ? 'The human just smacked you and you crashed into something. React out loud, upset and dramatic.'
+      : 'The human just gently helped you back onto your feet. React out loud, relieved and thankful.';
+    const line = await this.llm.chat([this.system(c), ...m.memory.slice(-4), { role: 'user', content: ask }]);
+    if (!line || !c.alive) return;
+    m.memory.push({ role: 'assistant', content: line });
+    await this.say(c, line);
   }
 
   /** Two creatures meet and talk; every line is generated from their personas and the moment. */

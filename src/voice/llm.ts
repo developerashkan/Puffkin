@@ -12,6 +12,7 @@ export class Ollama {
   status: 'unknown' | 'ok' | 'offline' | 'no-model' = 'unknown';
   models: { name: string; size: number }[] = [];
   private busy = 0;
+  lastError = '';
 
   async detect(preferred?: string | null): Promise<boolean> {
     try {
@@ -26,7 +27,8 @@ export class Ollama {
       this.model = pick.name;
       this.status = 'ok';
       return true;
-    } catch {
+    } catch (e) {
+      this.lastError = `can't reach Ollama at ${this.base} (${String((e as Error)?.message ?? e).slice(0, 60)})`;
       this.status = 'offline';
       return false;
     }
@@ -49,10 +51,11 @@ export class Ollama {
         }),
         signal: AbortSignal.timeout(25000),
       });
-      if (!r.ok) return null;
+      if (!r.ok) { this.lastError = `Ollama ${r.status}: ${(await r.text()).slice(0, 120)}`; return null; }
       const j = await r.json();
       return cleanLine(j.message?.content ?? '');
-    } catch {
+    } catch (e) {
+      this.lastError = String((e as Error)?.message ?? e).slice(0, 120);
       return null;
     } finally {
       this.busy--;

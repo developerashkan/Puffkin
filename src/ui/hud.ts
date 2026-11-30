@@ -41,6 +41,17 @@ export class Hud {
   private hintKey = '';
   private talkBtn!: HTMLButtonElement;
 
+  private voiceStatus?: HTMLElement;
+  setVoiceStatus(text: string, ok: boolean) {
+    if (!this.voiceStatus) {
+      this.voiceStatus = document.createElement('span');
+      this.voiceStatus.className = 'voice-status';
+      this.talkBtn.append(this.voiceStatus);
+    }
+    this.voiceStatus.textContent = text;
+    this.voiceStatus.dataset.ok = String(ok);
+  }
+
   setTalking(on: boolean, level = 0) {
     this.talkBtn.classList.toggle('on', on);
     this.talkBtn.style.setProperty('--level', String(level));

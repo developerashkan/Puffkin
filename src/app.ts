@@ -91,6 +91,7 @@ export class App {
       onPoke: (_c, at) => this.particles.emit({ pos: at, count: 10, colors: ['#ffffff', '#e8b94a'], speed: [1, 3], size: [0.04, 0.08], life: [0.3, 0.6], shape: 2, gravity: -2 }),
       onPet: (c) => {
         this.sfx.chirp(c.bodySize, 'happy');
+        c.cheer(0.25);
         const top = c.root.position.clone(); top.y += c.bodySize * 0.6;
         this.particles.emit({ pos: top, count: 6, colors: ['#ff4d8b', '#ff6b5a'], speed: [0.5, 1.5], up: 1.5, size: [0.12, 0.2], life: [0.9, 1.4], shape: 3, gravity: 1.5, drag: 2 });
       },
@@ -156,6 +157,7 @@ export class App {
     this.setupBlades();
     this.society = new Society(this.stage, this.physics, this.llm, this.voices);
     this.society.onSay = (c) => this.sfx.chirp(c.bodySize, 'hello');
+    this.society.onBabble = (c, s) => this.sfx.babble(c.bodySize, s);
     void this.llm.detect(new URLSearchParams(location.search).get('llm'));
     void this.listener.init().catch(() => {});
     this.listener.onAutoStop = () => void this.talk(false);
@@ -264,7 +266,7 @@ export class App {
     this.pointerHand = {
       slot: POINTER_SLOT, lm: makeHand('pinch', pos.x, pos.y, 60), pose: pinching ? 'pinch' : 'none', stablePose: pinching ? 'pinch' : 'none',
       poseAge: 1, pinching, justPinched: pinching && !prev?.pinching, justReleased: !pinching && !!prev?.pinching,
-      pinch: pos, tip: pos, aim: pos, palm: pos, size: 60, vel, age: 1, lost: 0,
+      pinch: pos, tip: pos, aim: pos, palm: pos, size: 60, vel, palmVel: vel, age: 1, lost: 0,
     };
   }
 
@@ -326,6 +328,13 @@ export class App {
       this.particles.emit({ pos: foot, count: Math.min(24, Math.round(v * 2)), colors: ['#ebe6d6', '#fffaf0'], speed: [0.5, v * 0.25], up: 0.5, size: [0.05, 0.12], life: [0.4, 0.8], gravity: -3, drag: 3 });
     },
     onChirp: (c, mood) => this.sfx.chirp(c.bodySize, mood),
+    onMood: (c, kind) => {
+      const top = c.root.position.clone(); top.y += c.bodySize * 0.6;
+      if (kind === 'angry') this.particles.emit({ pos: top, count: 7, colors: ['#ffffff', '#eeeeee'], speed: [0.4, 1.2], up: 1.6, size: [0.1, 0.18], life: [0.6, 1.1], gravity: 1.2, drag: 2.5 });
+      else this.particles.emit({ pos: top, count: 7, colors: ['#ff4d8b', '#ff6b5a'], speed: [0.5, 1.5], up: 1.5, size: [0.12, 0.2], life: [0.9, 1.4], shape: 3, gravity: 1.5, drag: 2 });
+      if (kind === 'happy' && this.society && this.llm.available && Math.random() < 0.5) void this.society.react(c, 'helped');
+      if (kind === 'angry' && this.society && this.llm.available && Math.random() < 0.25) void this.society.react(c, 'hurt');
+    },
     onStep: () => { if (this.stepSoundT <= 0) { this.sfx.step(); this.stepSoundT = 0.08; } },
   };
 
@@ -382,6 +391,54 @@ export class App {
   private brokenHoles: HoleMap[] = [];
   private holes = new Map<Creature, HoleMap>();
   private redrawHoles() { this.stage.setHoles([...this.brokenHoles, ...this.holes.values()]); }
+
+  /**
+   * Keep hiding a real object only while it is really still there. Every 0.4 s each footprint is
+   * compared with how the object looked when it was cut out; if it stays different (the object was
+   * picked up / moved, the camera moved), the footprint is dropped and the live video shows again.
+   */
+  private holeCheckT = 0;
+  private holeMiss = new Map<HoleMap, number>();
+  private probe = document.createElement('canvas');
+  private checkHoles(dt: number) {
+    this.holeCheckT -= dt;
+    if (this.holeCheckT > 0) return;
+    this.holeCheckT = 0.4;
+    const all = [...this.holes.entries(), ...this.brokenHoles.map((h) => [null, h] as const)];
+    if (!all.length) return;
+    this.probe.width = this.probe.height = 16;
+    const g = this.probe.getContext('2d', { willReadFrequently: true })!;
+    let changed = false;
+    for (const [owner, h] of all) {
+      const ref = h.ref;
+      if (!ref) continue;
+      // a hand over it right now is not "the object left"
+      const W = this.source.width, H = this.source.height;
+      const handOver = this.hands.hands.some((hd) => hd.lm.some((q) => {
+        const r = this.vp.toRaw(q.x, q.y);
+        return r.x * W > ref.x0 && r.x * W < ref.x0 + ref.w && r.y * H > ref.y0 && r.y * H < ref.y0 + ref.h;
+      }));
+      if (handOver) continue;
+      g.drawImage(this.source.el, ref.x0, ref.y0, ref.w, ref.h, 0, 0, 16, 16);
+      const d = g.getImageData(0, 0, 16, 16).data;
+      // share of cells that clearly changed (robust to a global lighting drift, sensitive to the
+      // object itself being gone even when it fills only part of its box)
+      let changedCells = 0;
+      for (let i = 0; i < 256; i++) {
+        const dd = Math.abs(d[i * 4] - ref.rgb[i * 3]) + Math.abs(d[i * 4 + 1] - ref.rgb[i * 3 + 1]) + Math.abs(d[i * 4 + 2] - ref.rgb[i * 3 + 2]);
+        if (dd > 75) changedCells++;
+      }
+      const miss = changedCells / 256 > 0.3 ? (this.holeMiss.get(h) ?? 0) + 1 : 0;
+      this.holeMiss.set(h, miss);
+      if (miss >= 3) {
+        changed = true;
+        if (owner) this.holes.delete(owner);
+        this.brokenHoles = this.brokenHoles.filter((x) => x !== h);
+        this.holeMiss.delete(h);
+      }
+    }
+    if (changed) this.redrawHoles();
+  }
   setFloor(y: number) {
     const f = Math.max(-1.2, Math.min(3.2, y));
     this.stage.setFloor(f);
@@ -511,6 +568,15 @@ export class App {
 
     for (const h of this.hands.hands) { h.justPinched = false; h.justReleased = false; }
     this.hud.update(dt);
+    // voice readiness, always visible next to the Talk button
+    this.voiceStatusT -= dt;
+    if (this.voiceStatusT <= 0) {
+      this.voiceStatusT = 1;
+      const stt = this.listener.status === 'ready' ? tr('sttReady') : this.listener.status === 'missing' ? tr('sttMissing') : tr('sttLoading');
+      const llm = this.llm.available ? `${tr('brain')}: ${this.llm.model?.replace(/^.*\//, '').replace(/-GGUF/i, '')}` : tr('brainOff');
+      this.hud.setVoiceStatus(`${stt} · ${llm}`, this.listener.status === 'ready' && this.llm.available);
+      if (!this.llm.available && Math.random() < 0.2) void this.llm.detect(new URLSearchParams(location.search).get('llm'));
+    }
     this.hud.setRecording(this.recorder.recording, (performance.now() - this.recorder.startedAt) / 1000);
     this.recorder.capture([this.dom.gl, this.dom.ov], this.stage.width, this.stage.height);
   }
@@ -546,12 +612,12 @@ export class App {
     for (const c of this.creatures) {
       if (c.state !== 'alive') continue;
       const sc = c.screenCircle(this.stage);
-      let near = Infinity, sp = 0, pose = 'none';
+      let near = Infinity, sp = 0, pose = 'none', hx: number | null = null;
       for (const h of this.hands.hands) {
         const d = Math.hypot(h.palm.x - sc.x, h.palm.y - sc.y) / Math.max(10, sc.r);
-        if (d < near) { near = d; sp = Math.hypot(h.vel.x, h.vel.y); pose = h.stablePose; }
+        if (d < near) { near = d; sp = Math.hypot(h.vel.x, h.vel.y); pose = h.stablePose; hx = this.stage.screenToWorld(h.palm.x, h.palm.y, 0).x; }
       }
-      c.sense(near, sp, pose);
+      c.sense(near, sp, pose, hx);
     }
     // walking is applied every physics substep, so contact friction never fights it
     this.physics.step(dt, () => { for (const c of this.creatures) c.preStep(); });
@@ -563,6 +629,7 @@ export class App {
     this.shatter.update(dt);
     this.particles.update(dt);
     this.updateOcclusion(rdt);
+    this.checkHoles(rdt);
     this.updateBladeLights();
     this.impactFlash = Math.max(0, this.impactFlash - rdt * 4);
     this.stage.setFx(Math.min(1, (1 - this.timeScale) * 1.15), this.impactFlash);
@@ -614,6 +681,7 @@ export class App {
   // ---------------- talking with the creatures ----------------
 
   private talking = false;
+  private voiceStatusT = 0;
   /** Push-to-talk: record while held; on release transcribe locally and let the creature answer. */
   async talk(down: boolean) {
     if (down) {
@@ -636,7 +704,11 @@ export class App {
     this.hud.setTalking(false);
     this.hud.toast(tr('thinking'), 2);
     const text = await this.listener.stop(getLang() === 'fa' ? 'persian' : 'english');
-    if (!text) { this.hud.toast(this.listener.error ? this.listener.error.slice(0, 80) : '…', 2); return; }
+    if (!text) {
+      const e = this.listener.error;
+      this.hud.toast(e === 'no sound from the microphone' ? tr('micSilent') : e === 'too short' ? tr('tooShort') : e ? `${tr('voiceError')}: ${e.slice(0, 70)}` : tr('heardNothing'), 3.5);
+      return;
+    }
     this.hud.toast(`“${text}”`, 3);
     // who are you talking to? the creature nearest your hand, else the one in the middle
     const alive = this.creatures.filter((c) => c.alive && c.rb && !c.piece);
@@ -648,7 +720,9 @@ export class App {
       return Math.hypot(sa.x - ref.x, sa.y - ref.y) <= Math.hypot(sb.x - ref.x, sb.y - ref.y) ? a : b;
     });
     target.sayHi();
-    await this.society.userSaid(text, target);
+    const before = this.society.bubbles.length;
+    await this.society.userSaid(text, target, this.listener.lastLang);
+    if (this.society.bubbles.length === before && this.llm.lastError) this.hud.toast(`Ollama: ${this.llm.lastError}`, 4);
   }
 
   // ---------------- light blade, shattering, bullet time ----------------
@@ -739,21 +813,37 @@ export class App {
         }
       }
     }
-    // a hard punch smashes
+    // a hit with the hand (fist, open hand, back of the hand…) launches it the way the hand moved
     for (const h of this.hands.hands) {
-      if (h.stablePose !== 'fist' || this.blades.isArmed(h.slot) || this.sliceCooldown > 0) continue;
-      const sp = Math.hypot(h.vel.x, h.vel.y);
-      if (sp < 1900 * (this.stage.height / 768)) continue;
+      // letting go of a pinch makes the fingertips jump: that is a release, not a hit
+      if (h.pinching || this.interaction.holding.has(h.slot)) this.lastPinchT.set(h.slot, this.time);
+      if (h.pinching || this.blades.isArmed(h.slot) || this.interaction.holding.has(h.slot)) continue;
+      if (this.time - (this.lastPinchT.get(h.slot) ?? -9) < 0.45) continue;
+      const sp = Math.hypot(h.palmVel.x, h.palmVel.y);
+      if (sp < 650 * (this.stage.height / 768)) continue;
+      const contacts = [h.palm, h.tip, { x: h.lm[12].x, y: h.lm[12].y }, { x: h.lm[4].x, y: h.lm[4].y }];
       for (const c of this.creatures) {
-        if (!c.alive || c.state === 'standing' || c.piece) continue;
+        if (!c.alive || !c.rb || c.state === 'grabbed' || c.state === 'standing' || (this.knockCd.get(c) ?? 0) > this.time) continue;
         const sc = c.screenCircle(this.stage);
-        if (Math.hypot(h.palm.x - sc.x, h.palm.y - sc.y) > sc.r * 0.9) continue;
-        this.smash(c, h.palm, { x: h.vel.x / sp, y: h.vel.y / sp });
-        break;
+        if (!contacts.some((p) => Math.hypot(p.x - sc.x, p.y - sc.y) < sc.r * 0.95)) continue;
+        this.knockCd.set(c, this.time + 0.5);
+        const upp = this.stage.unitsPerPx(c.root.position.z);
+        // same speed as the hand, in the hand's direction, with a little lift so it flies
+        const v = new THREE.Vector3(h.palmVel.x * upp, -h.palmVel.y * upp, 0);
+        if (v.length() > 28) v.setLength(28);
+        v.y += Math.min(4, v.length() * 0.25);
+        v.z = rand(-0.6, 0.6);
+        c.knock(v);
+        const at = this.stage.screenToWorld(sc.x, sc.y, c.root.position.z);
+        this.particles.emit({ pos: at, count: 18, colors: ['#ffffff', '#ffd27a'], speed: [2, 6], size: [0.03, 0.07], life: [0.3, 0.6], shape: 2, gravity: -4 });
+        this.sfx.thud(v.length()); this.sfx.whoosh(v.length());
+        if (v.length() > 14) this.comics.push({ p: { x: sc.x, y: sc.y }, text: pick(['BONK!', 'WHAM!', 'BOP!']), age: 0, rot: rand(-0.3, 0.3), color: pick(['#ff6b5a', '#e8b94a', '#38c8ff']) });
+        this.society?.event(`the human hit ${c.name} and sent it flying`);
       }
     }
   }
-
+  private knockCd = new Map<Creature, number>();
+  private lastPinchT = new Map<number, number>();
   private cake = (() => {
     // the inside of everything is sponge cake (a little joke that makes cuts satisfying)
     const cv = document.createElement('canvas');

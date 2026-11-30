@@ -22,6 +22,7 @@ export interface InteractionHooks {
 export class Interaction {
   /** slot → creature it holds */
   readonly holding = new Map<number, Creature>();
+  private heldVel = new Map<number, { x: number; y: number }>();
   private two: TwoHand | null = null;
   private petT = new Map<number, number>();
   private pokeCooldown = new Map<number, number>();
@@ -58,11 +59,16 @@ export class Interaction {
         const c = this.pick(creatures, h.pinch);
         if (c) { this.holding.set(h.slot, c); c.grab(h.slot); this.hooks.onGrab(c); }
       }
+      if (h.pinching && this.holding.has(h.slot)) this.heldVel.set(h.slot, { ...h.palmVel });
       if (!h.pinching && this.holding.has(h.slot)) {
         const c = this.holding.get(h.slot)!;
         this.holding.delete(h.slot);
         const upp = this.stage.unitsPerPx(c.root.position.z);
-        const v = new THREE.Vector3(h.vel.x * upp, -h.vel.y * upp, 0).multiplyScalar(1.15);
+        // throw with how the hand was moving while it still held on (the fingers opening jerk the
+        // landmarks; that must not turn a gentle set-down into a throw)
+        const hv = this.heldVel.get(h.slot) ?? h.palmVel;
+        this.heldVel.delete(h.slot);
+        const v = new THREE.Vector3(hv.x * upp, -hv.y * upp, 0).multiplyScalar(1.15);
         if (v.length() > 26) v.setLength(26);
         // a fast throw also sends it a little into the scene
         v.z = -Math.min(4, v.length() * 0.15);

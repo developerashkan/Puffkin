@@ -5,7 +5,7 @@
   "description": "Breathe life into anything: hold an object (or draw one in the air), blow, and it becomes a 3D creature you can grab and throw. Runs fully offline in the browser.",
   "type": "module",
   "scripts": {
-    "postinstall": "node scripts/copy-wasm.mjs",
+    "postinstall": "node scripts/copy-wasm.mjs && node scripts/fetch-voice.mjs",
     "dev": "vite --port 5180 --strictPort",
     "fetch-voice": "node scripts/fetch-voice.mjs",
     "build": "tsc --noEmit && vite build",

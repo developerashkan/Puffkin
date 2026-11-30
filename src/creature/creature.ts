@@ -30,7 +30,9 @@ export interface CreatureSpec {
 /** Events a creature reports to the app (sounds, particles, UI). */
 export interface CreatureHooks {
   onLand(c: Creature, impact: number): void;
-  onChirp(c: Creature, mood: 'happy' | 'scared' | 'giggle' | 'hello' | 'dizzy'): void;
+  onChirp(c: Creature, mood: 'happy' | 'scared' | 'giggle' | 'hello' | 'dizzy' | 'ouch' | 'angry' | 'thanks'): void;
+  /** Mood moments for effects: steam when angry, hearts when happy. */
+  onMood?(c: Creature, kind: 'angry' | 'happy'): void;
   onStep(c: Creature): void;
 }
 
@@ -101,6 +103,13 @@ export class Creature {
   private eyes: Eye[] = [];
   private mouthOpenMesh: THREE.Group;
   private smile: THREE.Mesh;
+  private brows: THREE.Mesh[] = [];
+  /** -1 furious … 0 fine … +1 delighted. Hits and crashes lower it; help and petting raise it. */
+  mood = 0;
+  /** Seconds since the human hit it (crashes during this time are the human's fault). */
+  private hitT = 0;
+  private helped = false;
+  private steamT = 0;
   private legs: Limb[] = [];
   private arms: Limb[] = [];
   private feet: Foot[] = [];
@@ -217,6 +226,13 @@ export class Creature {
       this.eyes.push({ group, pupil, base: new THREE.Vector3(e.x, e.y, e.z), grad: new THREE.Vector2(gr.x, gr.y), p: new THREE.Vector2(), v: new THREE.Vector2() });
     }
     // mouth: a closed smile, or an open mouth with a tongue when excited
+    // eyebrows: the quickest way to read a mood
+    const browGeo = new THREE.CapsuleGeometry(R * 0.085, R * 0.62, 4, 8);
+    browGeo.rotateZ(Math.PI / 2);
+    for (let i = 0; i < this.eyes.length; i++) {
+      const b = new THREE.Mesh(browGeo, SMILE_MAT);
+      this.brows.push(b); this.visual.add(b);
+    }
     this.smile = new THREE.Mesh(new THREE.TorusGeometry(R * 0.42, R * 0.07, 8, 28, Math.PI * 0.8), SMILE_MAT);
     this.smile.rotation.z = Math.PI + Math.PI * 0.1;
     this.mouthOpenMesh = new THREE.Group();
@@ -377,7 +393,11 @@ export class Creature {
    * What the creature perceives about the nearest hand, set by the app each frame:
    * distance in body radii, hand speed (px/s), and its pose.
    */
-  sense(near: number, speed: number, pose: string) {
+  /** World x of the nearest hand (upset creatures keep away from it). */
+  awayFrom: number | null = null;
+
+  sense(near: number, speed: number, pose: string, handX: number | null = null) {
+    this.awayFrom = near < 4 ? handX : null;
     if (this.state !== 'alive') return;
     this.flinchCd -= 1 / 60;
     if (near < 2.4 && speed > 1300 && this.flinchCd <= 0) {
@@ -411,6 +431,8 @@ export class Creature {
   release(slot: number, vel: THREE.Vector3) {
     this.grabbedBy.delete(slot);
     if (this.grabbedBy.size > 0 || !this.rb) return;
+    // set down gently while it was upset or knocked about: that's help, and it notices
+    if (vel.length() < 2.5 && (this.mood < -0.1 || this.hitT > 0)) this.helped = true;
     this.rb.setGravityScale(1, true);
     this.rb.setEnabledRotations(true, true, true, true);
     this.rb.setLinvel(vel, true);
@@ -418,6 +440,28 @@ export class Creature {
     this.rb.setAngvel({ x: rand(-1, 1) * spin * 0.5, y: rand(-1, 1) * spin * 0.3, z: -Math.sign(vel.x || 1) * spin }, true);
     this.setState('flying');
     if (vel.length() > 6) this.hooks.onChirp(this, 'scared');
+  }
+
+  /** Hit by a hand: flies off with the hand's own velocity, and takes it personally. */
+  knock(vel: THREE.Vector3) {
+    if (!this.rb || this.state === 'grabbed' || this.state === 'standing') return;
+    this.rb.setEnabledRotations(true, true, true, true);
+    this.rb.setLinvel(vel, true);
+    const spin = clamp(vel.length() * 0.7, 2, 14);
+    this.rb.setAngvel({ x: rand(-0.5, 0.5) * spin, y: rand(-0.3, 0.3) * spin, z: -Math.sign(vel.x || 1) * spin }, true);
+    this.setState('flying');
+    this.impactSpeed = 0;
+    this.hitT = 2.5;
+    this.helped = false;
+    this.mood = Math.max(-1, this.mood - 0.3);
+    this.jiggle(0.8); this.squashV -= 8;
+    this.hooks.onChirp(this, 'scared');
+  }
+
+  /** Petting and other kindness. */
+  cheer(amount: number) {
+    this.mood = Math.min(1, this.mood + amount);
+    if (amount >= 0.2) this.hooks.onMood?.(this, 'happy');
   }
 
   wind(strength: number, dt: number) {
@@ -501,6 +545,19 @@ export class Creature {
       this.squashV -= Math.min(10, dv.length() * 0.9);
       this.jiggle(Math.min(1, dv.length() * 0.08));
       this.hooks.onLand(this, dv.length());
+      if (this.hitT > 0 && dv.length() > 5) {
+        // crashed into something because the human hit it: OUCH, and now it's upset
+        this.mood = Math.max(-1, this.mood - 0.25);
+        this.hitT = Math.min(this.hitT, 0.35); // one or two "ouch"es per hit, not one per bounce
+        this.hooks.onChirp(this, 'ouch');
+        this.hooks.onMood?.(this, 'angry');
+      }
+    }
+    this.hitT = Math.max(0, this.hitT - dt);
+    this.mood += (0 - this.mood) * (1 - Math.exp(-0.025 * dt));
+    if (this.mood < -0.45 && this.state === 'alive') {
+      this.steamT -= dt;
+      if (this.steamT <= 0) { this.steamT = rand(0.8, 1.6); this.hooks.onMood?.(this, 'angry'); if (Math.random() < 0.4) this.hooks.onChirp(this, 'angry'); }
     }
     this.lastVel.copy(vel);
 
@@ -620,6 +677,14 @@ export class Creature {
     this.setState('alive');
     this.brainT = rand(0.3, 1);
     this.impactSpeed = 0;
+    if (this.helped) {
+      // you helped it back onto its feet
+      this.helped = false;
+      this.mood = Math.min(1, Math.max(0.1, this.mood + 0.7));
+      this.hooks.onChirp(this, 'thanks');
+      this.hooks.onMood?.(this, 'happy');
+      this.wave = 1.6;
+    }
   }
 
   private startRecover() {
@@ -663,7 +728,12 @@ export class Creature {
     this.idleT += dt;
     if (this.emote.t > 0) { this.emote.t -= dt; if (this.emote.t <= 0) this.emote = { kind: 'none', t: 0 }; }
     const busy = this.emote.kind === 'dance' || this.emote.kind === 'stretch' || this.emote.kind === 'cower' || this.emote.kind === 'sleep';
-    if (this.callTarget) {
+    const upset = this.mood < -0.35;
+    if (upset && this.awayFrom !== null && Math.abs(this.awayFrom - p.x) < 3) {
+      // upset: keep away from the human's hand
+      this.walkTarget.set(clamp(p.x - Math.sign(this.awayFrom - p.x || 1) * 2.5, -stage.halfW + 0.8, stage.halfW - 0.8), 0, clamp(p.z - 0.4, -1.6, 1.6));
+      this.walking = true;
+    } else if (this.callTarget && !upset) {
       this.walkTarget.set(clamp(this.callTarget.x, -stage.halfW + 0.8, stage.halfW - 0.8), 0, clamp(this.callTarget.z, -1.5, 1.5));
       this.walking = Math.abs(this.walkTarget.x - p.x) > 0.5;
       if (this.emote.kind === 'sleep') this.emote = { kind: 'none', t: 0 };
@@ -752,6 +822,21 @@ export class Creature {
     this.smile.position.set(m.x, m.y + R * 0.12, mz);
     this.mouthOpenMesh.position.set(m.x, m.y + R * 0.1, mz);
     this.mouthOpenMesh.scale.set(0.8 + this.mouthOpen * 0.3, Math.max(0.01, this.mouthOpen), 1);
+    // mood on the face: frown when upset, eyebrows angry / worried / happy
+    const md = this.mood;
+    this.smile.rotation.z = md < -0.25 ? Math.PI * 0.1 : Math.PI + Math.PI * 0.1;
+    if (md < -0.25) this.smile.position.y -= R * 0.32;
+    this.eyes.forEach((e, i) => {
+      const b = this.brows[i];
+      if (!b) return;
+      const side = e.base.x < m.x ? -1 : 1;
+      const lift = md > 0.3 ? 0.18 : 0;
+      b.position.set(e.base.x - side * R * 0.1, e.base.y + R * (1.12 + lift), e.base.z * inflZ + R * 0.28);
+      // angry: inner ends down; worried (dizzy/scared): inner ends up; happy: gentle arch
+      const ang = md < -0.25 ? -side * 0.5 : this.state === 'dizzy' || this.state === 'grabbed' ? side * 0.35 : side * -0.08;
+      b.rotation.z = b.rotation.z + (ang - b.rotation.z) * damp(10, dt);
+      b.visible = show && this.shape.hasMouth !== false;
+    });
     const mouth = this.shape.hasMouth !== false;
     this.smile.visible = mouth && show && this.mouthOpen < 0.35;
     this.mouthOpenMesh.visible = mouth && show && this.mouthOpen >= 0.35;

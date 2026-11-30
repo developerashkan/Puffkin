@@ -11,8 +11,8 @@ Everything runs locally: no account, no cloud API, nothing uploaded.
 ## Run
 
 ```powershell
-npm install          # also copies the WASM runtimes (MediaPipe, ONNX Runtime) into public/
-npm run fetch-voice  # optional: local speech-to-text (Whisper base, ~73 MB); "-- small" for better Persian
+npm install          # copies the WASM runtimes and fetches Whisper base (~73 MB) for speech-to-text
+npm run fetch-voice -- small  # optional: Whisper small (~240 MB), much better Persian
 npm run dev          # http://127.0.0.1:5180  (camera + mic need localhost or https)
 ```
 
@@ -44,8 +44,9 @@ const m = await import('/tests/e2e/flows.ts'); await m.runAll()
 | Point at a creature · open palm over it · palm held still | Poke · pet · call everyone over |
 | Fist near a creature | It cowers |
 | **Fist, then flick the index finger out** | **Light blade.** A deliberate fast swing through a creature cuts it cleanly in half (sponge-cake inside): the legs run around in panic, the half with the eyes lies there confused. Open your hand to put it away |
-| Hard punch with a fist | Smash into shards |
-| Hold **Talk** (or T) and speak | The creature nearest your hand answers out loud |
+| Hit it with your hand (any direction) | It flies off at your hand's speed; if it crashes into something it yells and gets upset (frown, angry brows, steam, keeps away from your hand) |
+| Pick an upset creature up gently and set it down · pet it | It cheers up and thanks you |
+| Hold **Talk** (or T) and speak, Persian or English | The creature nearest your hand answers (language detected automatically). The chip under Talk shows whether speech-to-text and Ollama are ready |
 | Leave them alone ~6 s | They form a little society: fetch bricks, build a tower or wall, chat, nap, dance, prank |
 | Body mode | Mini versions of you (your live face, your shirt) walk on your silhouette — bridge the lava |
 
@@ -60,9 +61,10 @@ Shift = second hand, `1/2/3` modes, `Esc` cancel.
 - **Object → creature** — cutout mask → colour-based recovery of filled-in openings (mug handles) →
   outline + holes → inflation with a super-elliptic profile shaped by monocular **depth** (the body
   follows the real object's 3D form) → the photo on the surface, colours bled past the rim.
-- **"It got up"** — the object's footprint is **inpainted live** in the compositor every frame by
+- **"It got up"** — while the real object is still there, its footprint is **inpainted live** in the compositor every frame by
   mirroring the current video across the footprint's edges (no frozen patch, no ghost); the floor
-  is calibrated to where the object stood.
+  is calibrated to where the object stood. The footprint is checked against how the object looked;
+  as soon as the real object is moved away (or the camera moves) it is dropped, so no broken patch stays.
 - **Realism** — one composite pass: camera + live inpainting + tone-mapped 3D + your hands in front
   (segmentation ∩ hand capsules) + sensor grain; light colour, exposure and reflections from the camera.
 - **Physics & life** — Rapier; walking is applied every physics substep with state-dependent

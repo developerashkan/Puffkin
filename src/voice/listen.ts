@@ -15,6 +15,10 @@ export class Listener {
   private rate = 48000;
   private silentT = 0;
   private spoke = false;
+  private noise = 0.004;
+  private peak = 0;
+  /** Language Whisper detected for the last utterance. */
+  lastLang: 'en' | 'fa' = 'en';
   onAutoStop: () => void = () => {};
 
   constructor() {
@@ -39,7 +43,7 @@ export class Listener {
   /** Start capturing from a mic source node. */
   start(ctx: AudioContext, source: AudioNode) {
     if (this.recording) return;
-    this.recording = true; this.chunks = []; this.silentT = 0; this.spoke = false;
+    this.recording = true; this.chunks = []; this.silentT = 0; this.spoke = false; this.peak = 0; this.noise = 0.004;
     this.rate = ctx.sampleRate;
     const node = ctx.createScriptProcessor(4096, 1, 1);
     node.onaudioprocess = (e) => {
@@ -49,7 +53,11 @@ export class Listener {
       let s = 0; for (let i = 0; i < d.length; i += 8) s += d[i] * d[i];
       this.level = Math.sqrt(s / (d.length / 8));
       const dt = d.length / this.rate;
-      if (this.level > 0.02) { this.spoke = true; this.silentT = 0; } else this.silentT += dt;
+      this.peak = Math.max(this.peak, this.level);
+      // laptop mics without auto-gain are quiet: compare against the room's own noise level
+      if (this.chunks.length <= 3) this.noise = Math.max(0.0015, Math.min(this.noise, this.level));
+      const speaking = this.level > Math.max(0.005, this.noise * 3);
+      if (speaking) { this.spoke = true; this.silentT = 0; } else this.silentT += dt;
       const total = this.chunks.length * 4096 / this.rate;
       if ((this.spoke && this.silentT > 1.1) || total > 9) this.onAutoStop();
     };
@@ -58,19 +66,25 @@ export class Listener {
     this.node = node;
   }
 
-  /** Stop and transcribe. Returns null if nothing was said. */
-  async stop(language: 'english' | 'persian'): Promise<string | null> {
+  /** Stop and transcribe (language auto-detected between Persian and English). Null if nothing was said. */
+  async stop(fallback: 'english' | 'persian'): Promise<string | null> {
     if (!this.recording) return null;
     this.recording = false;
     this.node?.disconnect();
     this.node = undefined;
-    if (!this.spoke) return null;
+    this.error = '';
     const pcm = resampleTo16k(this.chunks, this.rate);
-    if (pcm.length < 16000 * 0.3) return null;
-    const r = await this.call({ type: 'transcribe', audio: pcm, language }, [pcm.buffer]);
+    if (pcm.length < 16000 * 0.4) { this.error = 'too short'; return null; }
+    // even if the level gate never fired, let Whisper decide when there was any signal at all
+    if (!this.spoke && this.peak < 0.002) { this.error = 'no sound from the microphone'; return null; }
+    // normalise quiet recordings so Whisper hears them
+    let mx = 0; for (let i = 0; i < pcm.length; i++) mx = Math.max(mx, Math.abs(pcm[i]));
+    if (mx > 0 && mx < 0.5) { const g = Math.min(20, 0.7 / mx); for (let i = 0; i < pcm.length; i++) pcm[i] *= g; }
+    const r = await this.call({ type: 'transcribe', audio: pcm, language: 'auto', fallback }, [pcm.buffer]) as { text?: string; error?: string; lang?: string };
     if (r.error) { this.error = r.error; return null; }
+    this.lastLang = r.lang === 'fa' ? 'fa' : 'en';
     const t = (r.text ?? '').trim();
-    return t && !/^\[.*\]$/.test(t) ? t : null;
+    return t && !/^[[(].*[\])]$/.test(t) ? t : null;
   }
 }
 

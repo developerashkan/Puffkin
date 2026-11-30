@@ -137,21 +137,48 @@ export class Sfx {
   slowmoOut() { this.noise(0.35, 900, 0.7, 0.15, 'bandpass'); this.tone('sine', 40, 120, 0.35, 0.2); }
 
   /** Creature voice: two formant filters over a buzzy source; pitch rises for small creatures. */
-  chirp(size = 1, mood: 'happy' | 'scared' | 'giggle' | 'hello' | 'dizzy' = 'happy', pitch = 1) {
+  chirp(size = 1, mood: 'happy' | 'scared' | 'giggle' | 'hello' | 'dizzy' | 'ouch' | 'angry' | 'thanks' = 'happy', pitch = 1) {
     const base = (520 / Math.pow(size, 0.6)) * pitch;
-    const syll = mood === 'giggle' ? 4 : mood === 'scared' ? 2 : mood === 'dizzy' ? 3 : 2;
+    // per mood: syllables, gap, pitch factor, pitch bend, syllable length
+    const P: Record<string, [number, number, number, number, number]> = {
+      happy: [2, 0.13, 1, 0, 0.16], hello: [2, 0.13, 1, 0, 0.16], giggle: [4, 0.08, 1.1, 0, 0.12],
+      scared: [2, 0.13, 1.6, 1.5, 0.16], dizzy: [3, 0.14, 0.8, 0.6, 0.18],
+      ouch: [1, 0.2, 2.0, 0.45, 0.42],     // a long falling "AAAH"
+      angry: [3, 0.11, 0.55, 0.9, 0.14],   // low, harsh grumbling
+      thanks: [2, 0.15, 1.15, 1.35, 0.17], // two rising notes
+    };
+    const [syll, gap, fac, bendFix, len] = P[mood] ?? P.happy;
     for (let i = 0; i < syll; i++) {
-      const t = this.now + i * (mood === 'giggle' ? 0.08 : 0.13);
-      const o = this.ctx.createOscillator(); o.type = 'sawtooth';
-      const f0 = base * (mood === 'scared' ? 1.6 : mood === 'dizzy' ? 0.8 : 1) * rand(0.9, 1.25);
+      const t = this.now + i * gap;
+      const o = this.ctx.createOscillator(); o.type = mood === 'angry' ? 'square' : 'sawtooth';
+      const f0 = base * fac * rand(0.9, 1.2);
       o.frequency.setValueAtTime(f0, t);
-      const bend = mood === 'scared' ? 1.5 : mood === 'dizzy' ? 0.6 : mood === 'hello' ? (i ? 1.3 : 0.9) : rand(0.8, 1.4);
-      o.frequency.exponentialRampToValueAtTime(f0 * bend, t + 0.1);
-      const f1 = this.ctx.createBiquadFilter(); f1.type = 'bandpass'; f1.Q.value = 6; f1.frequency.value = rand(600, 900);
+      const bend = bendFix || (mood === 'hello' ? (i ? 1.3 : 0.9) : rand(0.8, 1.4));
+      o.frequency.exponentialRampToValueAtTime(f0 * bend, t + len * 0.8);
+      if (mood === 'angry') { // rough tremolo
+        const lfo = this.ctx.createOscillator(); lfo.frequency.value = 38;
+        const lg = this.ctx.createGain(); lg.gain.value = f0 * 0.08;
+        lfo.connect(lg); lg.connect(o.frequency); lfo.start(t); lfo.stop(t + len + 0.05);
+      }
+      const f1 = this.ctx.createBiquadFilter(); f1.type = 'bandpass'; f1.Q.value = 6; f1.frequency.value = mood === 'ouch' ? 1000 : rand(600, 900);
       const f2 = this.ctx.createBiquadFilter(); f2.type = 'bandpass'; f2.Q.value = 8; f2.frequency.value = rand(1500, 2600);
-      const g = this.ctx.createGain(); this.env(g, t, 0.01, 0.5, 0.1);
+      const g = this.ctx.createGain(); this.env(g, t, 0.01, mood === 'ouch' ? 0.75 : 0.5, len - 0.05);
       o.connect(f1); o.connect(f2); f1.connect(g); f2.connect(g); g.connect(this.master);
-      o.start(t); o.stop(t + 0.16);
+      o.start(t); o.stop(t + len + 0.05);
     }
   }
-}
+
+  /** Creature-language babble while a line is "spoken" without a matching system voice. */
+  babble(size: number, seconds: number, pitch = 1) {
+    const n = Math.max(2, Math.round(seconds / 0.17));
+    for (let i = 0; i < n; i++) {
+      const t = this.now + i * 0.17 + rand(-0.02, 0.03);
+      const o = this.ctx.createOscillator(); o.type = 'triangle';
+      const f0 = (420 / Math.pow(size, 0.5)) * pitch * rand(0.85, 1.3);
+      o.frequency.setValueAtTime(f0, t);
+      o.frequency.exponentialRampToValueAtTime(f0 * rand(0.8, 1.35), t + 0.1);
+      const f = this.ctx.createBiquadFilter(); f.type = 'bandpass'; f.Q.value = 5; f.frequency.value = rand(700, 1600);
+      const g = this.ctx.createGain(); this.env(g, t, 0.01, 0.32, 0.11);
+      o.connect(f); f.connect(g); g.connect(this.master); o.start(t); o.stop(t + 0.16);
+    }
+  }}
