@@ -35,7 +35,8 @@ export class BlowDetector {
     if (f.rmsDb < this.floorDb) this.floorDb = f.rmsDb;
     else this.floorDb += 0.8 * dt;
     this.floorDb = clamp(this.floorDb, -95, -38);
-    const loud = smoothstep(this.floorDb + 12, this.floorDb + 32, f.rmsDb);
+    // a gentle puff counts: no need to blow hard
+    const loud = smoothstep(this.floorDb + 9, this.floorDb + 24, f.rmsDb);
     const noisy = smoothstep(0.14, 0.38, f.flatness);
     const low = smoothstep(0.35, 0.75, f.lowRatio);
     this.raw = loud * Math.max(noisy, low * 0.85);

@@ -10,7 +10,8 @@ void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
 // live video (+ inpainted patches where real objects got up) → 3D scene (tone-mapped) →
 // your hands in front (occlusion) → sensor grain + vignette over all of it.
 const COMPOSITE_FRAG = /* glsl */`
-uniform sampler2D tScene; uniform sampler2D tBg; uniform sampler2D tPatch; uniform sampler2D tOcc;
+uniform sampler2D tScene; uniform sampler2D tBg; uniform sampler2D tHole; uniform sampler2D tOcc;
+uniform vec2 uHoleRes; uniform vec2 uBgRes;
 uniform vec2 uRawA; uniform vec2 uRawB; uniform float uHasBg; uniform float uShowScene;
 uniform float uTime; uniform float uGrain; uniform vec2 uRes; uniform float uExposure;
 uniform float uSlow; uniform float uFlash;
@@ -36,14 +37,38 @@ void main(){
   vec3 bg = vec3(0.92, 0.9, 0.84);
   if (uHasBg > 0.5) {
     bg = texture2D(tBg, tuv).rgb;
-    vec4 pt = texture2D(tPatch, tuv); // premultiplied: no dark fringes where it fades out
-    bg = bg * (1.0 - pt.a) + pt.rgb;
     if (uSlow > 0.01) {
       // bullet time: lens fringing on the real world
       vec2 off = (tuv - 0.5) * 0.012 * uSlow;
-      vec4 pr = texture2D(tPatch, tuv + off), pb = texture2D(tPatch, tuv - off);
-      bg.r = texture2D(tBg, tuv + off).r * (1.0 - pr.a) + pr.r;
-      bg.b = texture2D(tBg, tuv - off).b * (1.0 - pb.a) + pb.b;
+      bg.r = texture2D(tBg, tuv + off).r;
+      bg.b = texture2D(tBg, tuv - off).b;
+    }
+    // Live inpainting: where a real object got up and left, mirror the *current* video across the
+    // footprint's edges (distances stored per texel), so the spot follows lighting and passers-by.
+    vec4 hd = texture2D(tHole, tuv) * 255.0; // left, right, up, down (hole texels)
+    if (hd.r + hd.g > 0.5) {
+      vec2 px = 1.0 / uHoleRes;
+      vec2 jit = vec2(0.0, 1.0) / uBgRes;
+      // mirror across the left/right edges at a few depths (blurs away texture repetition)
+      vec3 l = vec3(0.0), r = vec3(0.0);
+      for (int k = 0; k < 3; k++) {
+        float o = 1.5 + float(k) * 2.5;
+        l += texture2D(tBg, tuv + vec2(-(2.0 * hd.r + o), 0.0) * px + jit * float(k - 1)).rgb;
+        r += texture2D(tBg, tuv + vec2(2.0 * hd.g + o, 0.0) * px - jit * float(k - 1)).rgb;
+      }
+      vec3 u = texture2D(tBg, tuv + vec2(0.0, 2.0 * hd.b + 1.5) * px).rgb;
+      vec3 d = texture2D(tBg, tuv + vec2(0.0, -(2.0 * hd.a + 1.5)) * px).rgb;
+      float wl = hd.g / (hd.r + hd.g);
+      vec3 horiz = (l * wl + r * (1.0 - wl)) / 3.0;
+      float wu = hd.a / max(1.0, hd.b + hd.a);
+      vec3 vert = u * wu + d * (1.0 - wu);
+      // horizontal mirroring keeps table/wall seams straight; vertical only helps very wide spans
+      float span = hd.r + hd.g, vspan = hd.b + hd.a;
+      float hv = clamp((span - vspan) / max(1.0, span + vspan), 0.0, 0.3);
+      vec3 fill = mix(horiz, vert, hv);
+      float edge = clamp(min(min(hd.r, hd.g), min(hd.b, hd.a)) / 3.0, 0.0, 1.0);
+      float occH = texture2D(tOcc, vUv).r; // a hand passing in front shows the live video
+      bg = mix(bg, fill, edge * (1.0 - occH));
     }
   }
   vec3 col = bg;
@@ -93,8 +118,11 @@ export class Stage {
   private compCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   private comp: THREE.ShaderMaterial;
   private bgTex: THREE.Texture | null = null;
-  readonly patchCanvas = document.createElement('canvas');
-  readonly patchTex: THREE.CanvasTexture;
+  /** Live-inpainting hole map (left/right/up/down distances), half the frame's resolution. */
+  holeData = new Uint8Array(4 * 4 * 4);
+  holeTex: THREE.DataTexture;
+  holeW = 4; holeH = 4;
+  readonly holeScale = 0.5;
   readonly occCanvas = document.createElement('canvas');
   readonly occTex: THREE.CanvasTexture;
   private pmrem: THREE.PMREMGenerator;
@@ -142,14 +170,16 @@ export class Stage {
     this.scene.add(this.floor);
 
     this.rt = new THREE.WebGLRenderTarget(4, 4, { samples: 4, type: THREE.HalfFloatType });
-    this.patchCanvas.width = 4; this.patchCanvas.height = 4;
-    this.patchTex = new THREE.CanvasTexture(this.patchCanvas);
+    this.holeTex = new THREE.DataTexture(this.holeData, 4, 4, THREE.RGBAFormat);
+    this.holeTex.magFilter = THREE.NearestFilter; this.holeTex.minFilter = THREE.NearestFilter;
+    this.holeTex.needsUpdate = true;
     this.occCanvas.width = 4; this.occCanvas.height = 4;
     this.occTex = new THREE.CanvasTexture(this.occCanvas);
     this.comp = new THREE.ShaderMaterial({
       vertexShader: COMPOSITE_VERT, fragmentShader: COMPOSITE_FRAG, depthTest: false, depthWrite: false,
       uniforms: {
-        tScene: { value: this.rt.texture }, tBg: { value: null }, tPatch: { value: this.patchTex }, tOcc: { value: this.occTex },
+        tScene: { value: this.rt.texture }, tBg: { value: null }, tHole: { value: this.holeTex }, tOcc: { value: this.occTex },
+        uHoleRes: { value: new THREE.Vector2(4, 4) }, uBgRes: { value: new THREE.Vector2(1280, 720) },
         uRawA: { value: new THREE.Vector2() }, uRawB: { value: new THREE.Vector2(1, 1) }, uHasBg: { value: 0 }, uShowScene: { value: 1 },
         uTime: { value: 0 }, uGrain: { value: 0.035 }, uRes: { value: new THREE.Vector2(1, 1) }, uExposure: { value: 1 },
         uSlow: { value: 0 }, uFlash: { value: 0 },
@@ -174,10 +204,35 @@ export class Stage {
     this.bgTex.generateMipmaps = false;
     this.comp.uniforms.tBg.value = this.bgTex;
     this.comp.uniforms.uHasBg.value = 1;
-    this.patchCanvas.width = w; this.patchCanvas.height = h;
-    this.patchTex.dispose();
-    this.patchTex.premultiplyAlpha = true;
-    this.patchTex.needsUpdate = true;
+    this.comp.uniforms.uBgRes.value.set(w, h);
+    this.holeW = Math.round(w * this.holeScale); this.holeH = Math.round(h * this.holeScale);
+    this.holeData = new Uint8Array(this.holeW * this.holeH * 4);
+    this.holeTex.dispose();
+    this.holeTex = new THREE.DataTexture(this.holeData, this.holeW, this.holeH, THREE.RGBAFormat);
+    this.holeTex.magFilter = THREE.NearestFilter; this.holeTex.minFilter = THREE.NearestFilter;
+    this.holeTex.needsUpdate = true;
+    this.comp.uniforms.tHole.value = this.holeTex;
+    this.comp.uniforms.uHoleRes.value.set(this.holeW, this.holeH);
+  }
+
+  /** Rebuild the hole map from footprints given in hole-texel coords (top-down rows). */
+  setHoles(maps: { x0: number; y0: number; w: number; h: number; data: Uint8Array }[]) {
+    const D = this.holeData, W = this.holeW, H = this.holeH;
+    D.fill(0);
+    for (const m of maps) {
+      for (let y = 0; y < m.h; y++) {
+        const ty = H - 1 - (m.y0 + y); // DataTexture rows run bottom-up
+        if (ty < 0 || ty >= H) continue;
+        for (let x = 0; x < m.w; x++) {
+          const tx = m.x0 + x;
+          if (tx < 0 || tx >= W) continue;
+          const s = (y * m.w + x) * 4;
+          if (!m.data[s] && !m.data[s + 1]) continue;
+          D.set(m.data.subarray(s, s + 4), (ty * W + tx) * 4);
+        }
+      }
+    }
+    this.holeTex.needsUpdate = true;
   }
 
   /** Background canvas sources need re-uploading when they change. */

@@ -1,29 +1,32 @@
 # Puffkin
 
-**Breathe life into anything.** Point at a real object on your desk (or draw one in the air), blow
-into the mic, and it inflates into a living 3D creature that stands up from the exact spot where
-the object stood — the real object disappears from the video. Then grab it, throw it, stretch it,
-or ignite a light blade from your fingertip and smash things in slow motion.
+**Breathe life into anything.** Point at a real object on your desk (or draw one in the air), give
+it a puff of breath, and it inflates into a living 3D creature that stands up from the exact spot
+where the object stood — the real object disappears from the video. Grab it, throw it, stretch it,
+talk to it, slice it in half with a light blade in slow motion, or leave the creatures alone and
+watch them build things together.
 
-Everything runs locally in the browser: no account, no API, no server, no upload.
+Everything runs locally: no account, no cloud API, nothing uploaded.
 
 ## Run
 
 ```powershell
-npm install        # also copies the MediaPipe WASM runtime into public/wasm
-npm run dev        # http://127.0.0.1:5180  (camera + mic need localhost or https)
+npm install          # also copies the WASM runtimes (MediaPipe, ONNX Runtime) into public/
+npm run fetch-voice  # optional: local speech-to-text (Whisper base, ~73 MB); "-- small" for better Persian
+npm run dev          # http://127.0.0.1:5180  (camera + mic need localhost or https)
 ```
 
-The three MediaPipe models ship in `public/models` (Apache-2.0), so after `npm install` nothing is fetched from the network.
+Talking needs [Ollama](https://ollama.com) running locally (`ollama serve`). Puffkin picks the
+lightest chat model you have (e.g. a 2B Q4 model); force one with `?llm=<model name>`.
 
 `http://127.0.0.1:5180/?demo` starts the no-camera demo (a rendered desk, mouse-driven virtual hand).
 
 ```powershell
-npm test           # unit tests (vitest)
-npm run build      # static build in dist/ — host anywhere, works offline
+npm test             # unit tests (vitest)
+npm run build        # static build in dist/
 ```
 
-Browser e2e checks (real cutout model, real physics, simulated hands) — open the demo page, then in the console:
+Browser e2e checks (real models, real physics, simulated hands) — open the demo page, then in the console:
 
 ```js
 const m = await import('/tests/e2e/flows.ts'); await m.runAll()
@@ -34,45 +37,57 @@ const m = await import('/tests/e2e/flows.ts'); await m.runAll()
 | Gesture | Does |
 |---|---|
 | Point at an object ~1 s (or click it) | Cut it out of the video as a sticker |
-| Blow into the mic (or hold Space / the Blow button) | Inflate it; at full it stands up and comes alive |
+| One or two short puffs (or hold Space / Blow) | It inflates, stands up and comes alive |
 | Point one finger and trace a loop in the air (Draw mode) | Your drawing becomes a creature |
-| Pinch → move → release | Grab, carry, throw (hand speed = throw speed) |
-| Two pinches | Resize, stretch and twist; over-stretch pops it |
-| Point at a creature | Poke (it giggles and hops) |
-| Open palm over it / held still elsewhere | Pet it / call everyone over |
-| Blow (nothing inflating) | Wind pushes creatures back |
-| **Fist, then flick the index finger out** | **Light blade** ignites; fast swings shatter creatures *and real objects* in bullet time; open hand to put it away |
-| Body mode | Your silhouette is the level: bridge the lava so the critters reach the portal |
+| Pinch → move → release | Grab, carry, throw |
+| Two pinches | Resize, stretch, twist; over-stretch pops it |
+| Point at a creature · open palm over it · palm held still | Poke · pet · call everyone over |
+| Fist near a creature | It cowers |
+| **Fist, then flick the index finger out** | **Light blade.** A deliberate fast swing through a creature cuts it cleanly in half (sponge-cake inside): the legs run around in panic, the half with the eyes lies there confused. Open your hand to put it away |
+| Hard punch with a fist | Smash into shards |
+| Hold **Talk** (or T) and speak | The creature nearest your hand answers out loud |
+| Leave them alone ~6 s | They form a little society: fetch bricks, build a tower or wall, chat, nap, dance, prank |
+| Body mode | Mini versions of you (your live face, your shirt) walk on your silhouette — bridge the lava |
 
 Demo keys: mouse = hand, hold left button = pinch, `P` point, `O` open, `F` fist (`F` then `P` = blade),
 Shift = second hand, `1/2/3` modes, `Esc` cancel.
 
 ## How it works
 
-- **Tracking** — MediaPipe Tasks (WASM, models in `public/models`): hand landmarker (21 points ×2),
-  interactive segmenter (object under a point), selfie segmenter (body mode + hand occlusion).
+- **Off the main thread** — every model runs in Web Workers (MediaPipe hands / cutout / person /
+  face / classifier, Depth Anything V2 Small, Whisper). Models warm up on the loading screen; the
+  page never freezes while a creature is built.
 - **Object → creature** — cutout mask → colour-based recovery of filled-in openings (mug handles) →
-  outline + holes → Teddy-style inflation with a super-elliptic profile (Delaunay mesh with
-  structured rim bands, watertight). The photo stays on the surface; edges are colour-bled so no background leaks.
-- **"It got up"** — the object's footprint is inpainted (row-mirror + push-pull fill) and drawn
-  under the live video; the floor is calibrated to the object's base.
-- **Realism** — one composite pass: camera + inpaint patches + tone-mapped 3D + your hands in
-  front (segmentation ∩ hand capsules) + sensor grain; light colour, exposure and reflections are
-  estimated from the camera image; soft shadows + contact shadows.
-- **Life** — Rapier physics, procedural two-bone IK legs/arms with stepping, googly eyes with a
-  spring-driven loose pupil, squash & stretch, jiggle/poke vertex shader, a small wander/call brain,
-  synthesized voice and sounds (WebAudio, no audio files).
-- **Blade & shatter** — fist→point gesture, swept-segment hit tests, Voronoi shell fracture with
-  per-shard rigid bodies (photo outside, clay inside), hit-stop + bullet time.
+  outline + holes → inflation with a super-elliptic profile shaped by monocular **depth** (the body
+  follows the real object's 3D form) → the photo on the surface, colours bled past the rim.
+- **"It got up"** — the object's footprint is **inpainted live** in the compositor every frame by
+  mirroring the current video across the footprint's edges (no frozen patch, no ghost); the floor
+  is calibrated to where the object stood.
+- **Realism** — one composite pass: camera + live inpainting + tone-mapped 3D + your hands in front
+  (segmentation ∩ hand capsules) + sensor grain; light colour, exposure and reflections from the camera.
+- **Physics & life** — Rapier; walking is applied every physics substep with state-dependent
+  friction (grippy when standing, no sliding on landings); soft-body secondary motion (the body lags
+  and wobbles back), bouncy stride, idle behaviours (look around, dance, stretch, nap), flinch and
+  cower reactions, two-bone IK legs/arms, googly eyes with a loose pupil.
+- **Blade** — fist→point gesture, swept-segment hit tests; cuts only when deliberate; the mesh is
+  split along the cut plane with closed caps (`src/fx/slice.ts`); hit-stop + bullet time.
+- **Society** — per-creature Q-learning over high-level actions with personality biases and softmax
+  exploration; rewards come from the physics world (bricks placed, height records shared,
+  collapses). Conversations are generated live by the local LLM from each creature's persona
+  (what object it is, per the on-device classifier), memory and recent events — nothing scripted.
+- **Voice** — push-to-talk capture → Whisper (local) → Ollama → system speech synthesis
+  (local voices) with a pitch per creature.
 
 ```
 src/
-  input/     camera & demo sources, hand tracking + gestures, simulated hands
-  vision/    MediaPipe wrappers (local models)
-  creature/  contour, inflation, anatomy, creature, limbs, factory (mask/stroke → creature)
+  vision/    worker (MediaPipe, depth), build pipeline, client
+  voice/     Ollama client, Whisper worker + capture, speech synthesis
+  society/   society: learning agents, bricks, conversations
+  creature/  contour, inflation, body data, creature, limbs, factory
   world/     stage (render/composite), physics, interaction, particles, viewport
-  fx/        inpainting, light blade, shatter, recorder
-  modes/     object/draw creation flow, body-world game
+  fx/        light blade, slicing, shatter, recorder
+  modes/     creation flow, body world + mini-me critters
+  input/     camera & demo sources, hands + gestures, simulated hands
   audio/     blow detector, mic, synthesized sfx
   ui/        HUD, overlay, i18n (English / فارسی), theme
 ```
@@ -80,5 +95,8 @@ src/
 ## Limits
 
 - Transparent glass and objects that match the background segment poorly.
-- The inpainted spot is a still patch: if the camera moves a lot, it no longer lines up.
-- Hand occlusion and the person-safety check for the blade need the real camera (not testable in the demo).
+- The inpainted spot assumes a mostly still camera.
+- Persian speech recognition is much better with `npm run fetch-voice -- small`; spoken Persian
+  replies need a Persian system voice (otherwise the line shows as a bubble only).
+- Hand occlusion, the live face/shirt of the mini-me critters and the person-safety checks need
+  the real camera (not testable in the demo).

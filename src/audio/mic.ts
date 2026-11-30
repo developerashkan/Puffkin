@@ -7,6 +7,8 @@ export class BlowMic {
   private td?: Float32Array<ArrayBuffer>;
   private det = new BlowDetector();
   private stream?: MediaStream;
+  /** The raw mic node (push-to-talk records from it too). */
+  source?: MediaStreamAudioSourceNode;
   enabled = false;
   /** Strength from keyboard / on-screen button / simulation; combined with the mic. */
   manual = 0;
@@ -17,6 +19,7 @@ export class BlowMic {
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
       });
       const src = ctx.createMediaStreamSource(this.stream);
+      this.source = src;
       this.analyser = ctx.createAnalyser();
       this.analyser.fftSize = 2048;
       this.analyser.smoothingTimeConstant = 0.2;

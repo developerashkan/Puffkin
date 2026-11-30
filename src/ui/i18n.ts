@@ -47,6 +47,12 @@ const STR = {
     fa: 'نمایشی: ماوس = دست · دکمه‌ی چپ = نیشگون · P اشاره · O باز · F مشت · F بعد P = شمشیر نوری · دست دوم: Shift',
   },
   clear: { en: 'Clear all', fa: 'پاک کردن همه' },
+  talk: { en: 'Talk', fa: 'حرف بزن' },
+  listening: { en: 'Listening… speak to them', fa: 'دارم گوش می‌دهم… با آن‌ها حرف بزن' },
+  thinking: { en: 'They are thinking…', fa: 'دارند فکر می‌کنند…' },
+  llmOffline: { en: 'Start Ollama to talk with them (ollama serve)', fa: 'برای حرف زدن، Ollama را اجرا کن (ollama serve)' },
+  voiceMissing: { en: 'Voice model missing: run npm run fetch-voice', fa: 'مدل گفتار نصب نیست: npm run fetch-voice را اجرا کن' },
+  noCreature: { en: 'Make a creature first, then talk to it', fa: 'اول یک موجود بساز، بعد با آن حرف بزن' },
 } as const;
 
 export type Key = keyof typeof STR;

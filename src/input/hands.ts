@@ -1,4 +1,3 @@
-import type { NormalizedLandmark } from '@mediapipe/tasks-vision';
 import type { V2, V3 } from '../util/math';
 import { OneEuro } from '../util/oneEuro';
 import type { Viewport } from '../world/viewport';
@@ -42,7 +41,7 @@ export class HandManager {
   hands: Hand[] = [];
 
   /** Feed raw MediaPipe landmarks (normalised, un-mirrored). */
-  updateFromMediaPipe(results: NormalizedLandmark[][], vp: Viewport, t: number, dt: number) {
+  updateFromMediaPipe(results: { x: number; y: number; z: number }[][], vp: Viewport, t: number, dt: number) {
     const sets = results.map((lms) => lms.map((l) => {
       const p = vp.toDisplay(l.x, l.y);
       return { x: p.x, y: p.y, z: l.z * vp.vw * vp.scale };

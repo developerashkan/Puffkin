@@ -6,3 +6,5 @@ public/wasm/
 .claude/
 *.log
 .DS_Store
+public/ort/
+public/models/whisper-*/

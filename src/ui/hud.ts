@@ -12,6 +12,7 @@ export interface HudHandlers {
   rec(): void;
   clear(): void;
   lang(): void;
+  talk(down: boolean): void;
 }
 
 const ICON = {
@@ -38,6 +39,12 @@ export class Hud {
   private soundBtn!: HTMLButtonElement;
   private langBtn!: HTMLButtonElement;
   private hintKey = '';
+  private talkBtn!: HTMLButtonElement;
+
+  setTalking(on: boolean, level = 0) {
+    this.talkBtn.classList.toggle('on', on);
+    this.talkBtn.style.setProperty('--level', String(level));
+  }
 
   constructor(root: HTMLElement, private h: HudHandlers) {
     this.root = root;
@@ -99,6 +106,14 @@ export class Hud {
     const cancel = this.btn('ghost-btn', t('cancel'), t('cancel'), () => this.h.cancel());
     this.blowCluster.append(blow, cancel);
 
+    // push-to-talk: hold to speak to the creatures (also: hold T)
+    this.talkBtn = document.createElement('button');
+    this.talkBtn.className = 'talk-btn';
+    this.talkBtn.innerHTML = `${ICON.mic}<span>${t('talk')}</span>`;
+    const tDown = (e: Event) => { e.preventDefault(); e.stopPropagation(); this.h.talk(true); };
+    const tUp = () => this.h.talk(false);
+    this.talkBtn.addEventListener('pointerdown', tDown);
+    this.talkBtn.addEventListener('pointerup', tUp); this.talkBtn.addEventListener('pointercancel', tUp);
     this.toastEl = document.createElement('div'); this.toastEl.className = 'toast';
     this.loadingEl = document.createElement('div'); this.loadingEl.className = 'loading';
     this.loadingEl.innerHTML = `<div class="spinner"></div><div>${t('loading')}</div>`;
@@ -120,7 +135,7 @@ export class Hud {
       this.btn('secondary-btn', t('demo'), t('demo'), () => this.h.start('demo')),
       this.btn('ghost-btn lang-start', getLang() === 'fa' ? 'English' : 'فارسی', 'Language', () => this.h.lang()),
     );
-    this.root.append(top, hint, this.blowCluster, this.toastEl, this.loadingEl, this.startEl);
+    this.root.append(top, hint, this.blowCluster, this.talkBtn, this.toastEl, this.loadingEl, this.startEl);
   }
 
   rebuild() { this.build(); }

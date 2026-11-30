@@ -2,10 +2,16 @@ import * as THREE from 'three';
 import { BlowMic } from './audio/mic';
 import { Sfx } from './audio/sfx';
 import { Creature, type CreatureHooks } from './creature/creature';
-import { specFromMask, specFromStroke, type BuildResult, type Patch } from './creature/factory';
+import { specFromPayload, specFromStroke, type BuildResult } from './creature/factory';
+import type { HoleMap, RawToWorld } from './vision/buildCore';
 import { Recorder } from './fx/recorder';
 import { BladeSystem, sweptHitsCircle, type Swing } from './fx/blade';
 import { Shatter } from './fx/shatter';
+import { sliceBody } from './fx/slice';
+import { Society } from './society/society';
+import { Ollama } from './voice/llm';
+import { Listener } from './voice/listen';
+import { Voices } from './voice/tts';
 import { BONES, convexHull } from './input/gestures';
 import { HandManager, type Hand } from './input/hands';
 import { SimHands } from './input/sim';
@@ -17,7 +23,7 @@ import { Hud, type Mode } from './ui/hud';
 import { getLang, setLang, t as tr } from './ui/i18n';
 import { Overlay } from './ui/overlay';
 import { pick, rand, type V2 } from './util/math';
-import { Vision } from './vision/vision';
+import { VisionClient } from './vision/client';
 import { Interaction } from './world/interaction';
 import { CONFETTI, Particles } from './world/particles';
 import { Physics } from './world/physics';
@@ -32,7 +38,11 @@ export class App {
   overlay: Overlay;
   particles = new Particles();
   physics!: Physics;
-  vision = new Vision();
+  vision = new VisionClient();
+  llm = new Ollama();
+  voices = new Voices();
+  listener = new Listener();
+  society!: Society;
   hands = new HandManager();
   vp = new Viewport();
   mic = new BlowMic();
@@ -109,9 +119,11 @@ export class App {
       clear: () => {
         // reset the scene: creatures pop, broken real objects come back, shards vanish
         for (const c of [...this.creatures]) this.pop(c);
-        this.brokenPatches = []; this.redrawPatches();
+        this.brokenHoles = []; this.redrawHoles();
         this.shatter?.clear();
+        this.society?.clear();
       },
+      talk: (d) => void this.talk(d),
       lang: () => { setLang(getLang() === 'fa' ? 'en' : 'fa'); this.hud.rebuild(); this.hud.setMode(this.mode); if (this.running) this.hud.hideStart(); },
     });
     this.hud.setMode('object');
@@ -142,13 +154,17 @@ export class App {
     this.resize();
     this.stage.setSource(el, this.source.width, this.source.height);
     this.setupBlades();
-    const loads: Promise<unknown>[] = [this.vision.loadCutter().catch((e) => { this.lastError = String(e); })];
-    if (this.source.kind === 'camera') {
-      loads.push(this.vision.loadHands());
-      void this.vision.loadPerson().catch(() => { /* occlusion falls back to hand capsules */ });
-      if (kind === 'camera') void this.toggleMic();
-    }
-    await Promise.all(loads);
+    this.society = new Society(this.stage, this.physics, this.llm, this.voices);
+    this.society.onSay = (c) => this.sfx.chirp(c.bodySize, 'hello');
+    void this.llm.detect(new URLSearchParams(location.search).get('llm'));
+    void this.listener.init().catch(() => {});
+    this.listener.onAutoStop = () => void this.talk(false);
+    // every model loads and warms up inside the vision worker: the page never freezes for it
+    const cam = this.source.kind === 'camera';
+    await this.vision.init({ hands: cam, person: cam, face: false }).catch((e) => { this.lastError = String(e); });
+    if (this.useDepth) void this.vision.warmDepth().catch(() => {});
+    if (cam) void this.toggleMic();
+    await this.prewarmShaders();
     this.hud.loading(false);
     this.running = true;
     this.last = performance.now() / 1000;
@@ -183,7 +199,7 @@ export class App {
     if (m === 'body') {
       this.interaction.enabled = false;
       this.body.enter(this.stage.width, this.stage.height, this.creatures.filter((c) => c.alive).map((c) => c.spec.thumb));
-      if (this.source?.kind === 'camera') void this.vision.loadPerson();
+      if (this.source?.kind === 'camera') void this.vision.want({ hands: true, person: true, face: true });
     } else {
       this.interaction.enabled = true;
       this.puff.setSub(m);
@@ -209,8 +225,9 @@ export class App {
       if (e.key === '2') this.setMode('draw');
       if (e.key === '3') this.setMode('body');
       if (e.key === 'Escape') this.puff.cancel();
+      if ((e.key === 't' || e.key === 'T') && !e.repeat && !this.sim) void this.talk(true);
     });
-    window.addEventListener('keyup', (e) => { if (e.code === 'Space') this.keyBlow = false; });
+    window.addEventListener('keyup', (e) => { if (e.code === 'Space') this.keyBlow = false; if ((e.key === 't' || e.key === 'T') && !this.sim) void this.talk(false); });
     app.addEventListener('pointerdown', (e) => {
       if (!this.running || this.sim) return;
       this.sfx.resume();
@@ -262,28 +279,46 @@ export class App {
 
   // ---------------- creation ----------------
 
-  private nextFrame() { return new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))); }
-
-  async cutAt(p: V2, waitForPaint = true): Promise<BuildResult> {
-    if (waitForPaint) await this.nextFrame();
-    await this.vision.loadCutter();
-    const src = this.source;
-    const snap = document.createElement('canvas');
-    snap.width = src.width; snap.height = src.height;
-    snap.getContext('2d')!.drawImage(src.el, 0, 0, snap.width, snap.height);
-    const raw = this.vp.toRaw(p.x, p.y);
-    if (raw.x < 0 || raw.x > 1 || raw.y < 0 || raw.y > 1) return { ok: false, reason: 'nothing' };
-    let conf: ReturnType<Vision['cutAt']> = null;
-    try { conf = this.vision.cutAt(snap, raw.x, raw.y); } catch (e) { this.lastError = String(e); console.error(e); }
-    if (!conf) return { ok: false, reason: 'nothing' };
-    // Only a hand that grips the object is cut out of it; the pointing hand is just hovering
-    // (and simulated hands are not in the image at all).
-    const hulls = src.kind === 'camera'
-      ? this.hands.hands.filter((h) => h.stablePose !== 'point').map((h) => convexHull(h.lm).map((q) => this.vp.toRaw(q.x, q.y)))
-      : [];
-    return specFromMask(conf, raw, hulls, snap, snap.width, snap.height, this.vp, this.stage);
+  /** raw camera px → world (z = 0): linear, because the virtual camera looks straight ahead */
+  rawToWorld(): RawToWorld {
+    const W = this.source.width, H = this.source.height;
+    const d0 = this.vp.toDisplay(0, 0), d1 = this.vp.toDisplay(1, 1);
+    const w0 = this.stage.screenToWorld(d0.x, d0.y, 0), w1 = this.stage.screenToWorld(d1.x, d1.y, 0);
+    return { ax: (w1.x - w0.x) / W, bx: w0.x, ay: (w1.y - w0.y) / H, by: w0.y };
   }
 
+  useDepth = true;
+
+  /** Cut out the object under a display point. All the heavy work happens in the vision worker. */
+  async cutAt(p: V2): Promise<BuildResult> {
+    const raw = this.vp.toRaw(p.x, p.y);
+    if (raw.x < 0 || raw.x > 1 || raw.y < 0 || raw.y > 1) return { ok: false, reason: 'nothing' };
+    // simulated hands are not in the image, so they can't be holding anything
+    const hands = this.source.kind === 'camera'
+      ? this.hands.hands.map((h) => ({ lm: h.lm.map((q) => this.vp.toRaw(q.x, q.y)), pointing: h.stablePose === 'point' }))
+      : [];
+    try {
+      const payload = await this.vision.build(this.source.el, raw, hands, this.rawToWorld(), this.stage.holeScale, this.useDepth);
+      return specFromPayload(payload);
+    } catch (e) {
+      this.lastError = String(e);
+      return { ok: false, reason: 'nothing' };
+    }
+  }
+
+  /** Compile the creature shaders once at start, so the first creature doesn't hitch. */
+  private async prewarmShaders() {
+    try {
+      const r = specFromStroke(Array.from({ length: 40 }, (_, i) => ({ x: 300 + Math.cos(i / 6.37) * 80, y: 300 + Math.sin(i / 6.37) * 80 })), this.stage);
+      if (!r.ok) return;
+      const c = new Creature(r.spec, this.hooks);
+      c.inflate = 1; c.limbs.visible = true;
+      this.stage.scene.add(c.root, c.world);
+      await this.stage.renderer.compileAsync(this.stage.scene, this.stage.camera);
+      this.stage.render(0, true);
+      c.root.removeFromParent(); c.world.removeFromParent();
+    } catch (e) { this.lastError = String(e); }
+  }
   private hooks: CreatureHooks = {
     onLand: (c, v) => {
       if (v > 9) this.sfx.boing(c.bodySize); else this.sfx.thud(v);
@@ -299,15 +334,16 @@ export class App {
     this.stage.scene.add(c.root, c.world);
     this.creatures.push(c);
     // the real object "leaves" its spot: inpainted background goes where it stood…
-    if (r.extra.patch) { this.patches.set(c, r.extra.patch); this.redrawPatches(); }
+    if (r.extra.hole) { this.holes.set(c, r.extra.hole); this.redrawHoles(); }
     // …and the floor is wherever it was standing
     if (r.extra.floorY !== undefined) this.setFloor(r.extra.floorY);
     c.floorY = this.stage.floorY;
     this.sfx.snip();
     this.flash = 0.55;
-    const pts = r.spec.contour;
-    for (let i = 0; i < pts.length; i += 4) {
-      const p = new THREE.Vector3(pts[i].x + r.spec.at.x, pts[i].y + r.spec.at.y, 0.1);
+    const b = r.spec.body.bounds;
+    for (let i = 0; i < 36; i++) {
+      const a = (i / 36) * Math.PI * 2;
+      const p = new THREE.Vector3(r.spec.at.x + Math.cos(a) * (b.maxX - b.minX) * 0.5, r.spec.at.y + Math.sin(a) * (b.maxY - b.minY) * 0.5, 0.1);
       this.particles.emit({ pos: p, count: 1, colors: ['#ffffff', '#e8b94a'], speed: [0.2, 0.8], size: [0.05, 0.1], life: [0.5, 0.9], shape: 2, gravity: 0, drag: 2 });
     }
     // too many friends: the oldest one says goodbye
@@ -321,6 +357,7 @@ export class App {
     this.sfx.pop(); this.sfx.wake();
     this.particles.emit({ pos: c.root.position.clone(), count: 120, colors: CONFETTI, speed: [2, 7], up: 2, size: [0.05, 0.11], life: [1.2, 2.2], shape: 1, gravity: -6, drag: 1.5 });
     this.tags.set(c, 3.5);
+    this.society?.event(`${c.name} came to life`);
   }
 
   pop(c: Creature) {
@@ -338,21 +375,13 @@ export class App {
     c.destroy(this.physics);
     this.creatures = this.creatures.filter((x) => x !== c);
     this.tags.delete(c);
-    if (broken) { const p = this.patches.get(c); this.patches.delete(c); if (p) this.brokenPatches.push(p); return; }
+    if (broken) { const h = this.holes.get(c); this.holes.delete(c); if (h) this.brokenHoles.push(h); return; }
     // the real object reappears where it was
-    if (this.patches.delete(c)) this.redrawPatches();
+    if (this.holes.delete(c)) this.redrawHoles();
   }
-  private brokenPatches: Patch[] = [];
-
-  private patches = new Map<Creature, Patch>();
-  private redrawPatches() {
-    const pc = this.stage.patchCanvas;
-    const g = pc.getContext('2d')!;
-    g.clearRect(0, 0, pc.width, pc.height);
-    for (const p of [...this.brokenPatches, ...this.patches.values()]) g.drawImage(p.canvas, p.x0, p.y0);
-    this.stage.patchTex.needsUpdate = true;
-  }
-
+  private brokenHoles: HoleMap[] = [];
+  private holes = new Map<Creature, HoleMap>();
+  private redrawHoles() { this.stage.setHoles([...this.brokenHoles, ...this.holes.values()]); }
   setFloor(y: number) {
     const f = Math.max(-1.2, Math.min(3.2, y));
     this.stage.setFloor(f);
@@ -371,14 +400,10 @@ export class App {
     const hands = this.hands.hands.filter((h) => h.lost === 0);
     if (this.source.kind !== 'camera' || !hands.length) { this.stage.occTex.needsUpdate = true; return; }
     const sx = oc.width / this.stage.width, sy = oc.height / this.stage.height;
-    // person mask at ~15 Hz
+    // person mask from the worker, ~15 Hz (non-blocking)
     this.occT -= dt;
-    if (this.occT <= 0 && this.vision.person) {
-      this.occT = 1 / 15;
-      const pc = this.personCanvas.getContext('2d')!;
-      pc.drawImage(this.source.el, 0, 0, this.personCanvas.width, this.personCanvas.height);
-      try { this.personMask = this.vision.segmentPerson(this.personCanvas, performance.now()); } catch { this.personMask = null; }
-    }
+    if (this.occT <= 0) { this.occT = 1 / 15; this.vision.pumpPerson(this.source.el); }
+    this.personMask = this.vision.personMask;
     g.save();
     g.scale(sx, sy);
     g.lineCap = 'round'; g.lineJoin = 'round';
@@ -437,6 +462,8 @@ export class App {
   }
 
   private bgFrame = -1;
+  private handsSeq = 0;
+  private handsT = 0;
   private slowT = 0;
   private quality = 2;
   /** Weak GPU (or none): drop pixel ratio, then shadow resolution, so interaction stays responsive. */
@@ -461,12 +488,14 @@ export class App {
 
     // hands
     if (this.sim) this.hands.update(this.sim.landmarks(), t, dt);
-    else if (src.frame !== this.lastFrame && this.vision.hands) {
-      this.lastFrame = src.frame;
-      try {
-        const res = this.vision.detectHands(src.el, performance.now());
-        if (res) this.hands.updateFromMediaPipe(res.landmarks, this.vp, t, dt);
-      } catch (e) { this.lastError = String(e); }
+    else {
+      // hand tracking runs in the worker; results arrive a frame later and never block rendering
+      if (src.frame !== this.lastFrame) { this.lastFrame = src.frame; this.vision.pumpHands(src.el); }
+      if (this.vision.handsSeq !== this.handsSeq) {
+        this.handsSeq = this.vision.handsSeq;
+        const hdt = Math.max(1 / 120, t - this.handsT); this.handsT = t;
+        this.hands.updateFromMediaPipe(this.vision.hands.map((h) => h.map(([x, y, z]) => ({ x, y, z }))), this.vp, t, hdt);
+      }
     }
     this.updatePointerHand(t);
     const allHands = this.pointerHand ? [...this.hands.hands, this.pointerHand] : this.hands.hands;
@@ -513,9 +542,24 @@ export class App {
     const circles = this.creatures.filter((c) => c.alive).map((c) => c.screenCircle(this.stage));
     this.physics.updateHands(this.hands.hands, this.stage, this.interaction.grabbingSlots(), (h) =>
       circles.some((sc) => Math.hypot(sc.x - h.pinch.x, sc.y - h.pinch.y) < sc.r * 1.3 || Math.hypot(sc.x - h.palm.x, sc.y - h.palm.y) < sc.r * 1.2));
-    this.physics.step(dt, () => {});
+    // what each creature perceives of the nearest hand (flinch, cower, wake up)
+    for (const c of this.creatures) {
+      if (c.state !== 'alive') continue;
+      const sc = c.screenCircle(this.stage);
+      let near = Infinity, sp = 0, pose = 'none';
+      for (const h of this.hands.hands) {
+        const d = Math.hypot(h.palm.x - sc.x, h.palm.y - sc.y) / Math.max(10, sc.r);
+        if (d < near) { near = d; sp = Math.hypot(h.vel.x, h.vel.y); pose = h.stablePose; }
+      }
+      c.sense(near, sp, pose);
+    }
+    // walking is applied every physics substep, so contact friction never fights it
+    this.physics.step(dt, () => { for (const c of this.creatures) c.preStep(); });
     this.gameTime += dt;
     for (const c of this.creatures) c.update(dt, this.gameTime, this.physics, this.stage);
+    for (const c of [...this.creatures]) if (c.life <= 0) this.pop(c);
+    this.society.lang = getLang();
+    this.society.update(dt, this.creatures, this.hands.hands.length > 0 || this.pointer.down || this.listener.recording);
     this.shatter.update(dt);
     this.particles.update(dt);
     this.updateOcclusion(rdt);
@@ -530,6 +574,22 @@ export class App {
     o.hands(this.hands.hands, this.interaction.grabbingSlots(), !!this.sim);
     this.blades.draw(o.g, t);
     for (const w of this.comics) { w.age += rdt; o.comic(w.p, w.text, w.age, w.rot, w.color); }
+    for (const b of this.society.bubbles) {
+      const top = b.c.root.position.clone(); top.y += b.c.bodySize * 0.6 + 0.15;
+      o.bubble(this.stage.worldToScreen(top), b.text, Math.min(1, (b.dur - b.t) * 3, b.t * 6));
+    }
+    if (this.society.active) for (const c of this.creatures) {
+      const act = this.society.thought(c);
+      if (!act || this.society.bubbles.some((b) => b.c === c)) continue;
+      const top = c.root.position.clone(); top.y += c.bodySize * 0.6 + 0.1;
+      const sp = this.stage.worldToScreen(top);
+      o.thought({ x: sp.x + 24, y: sp.y - 10 }, act, t + c.id);
+    }
+    for (const c of this.creatures) {
+      if (c.emote.kind !== 'sleep') continue;
+      const top = c.root.position.clone(); top.y += c.bodySize * 0.55;
+      o.zzz(this.stage.worldToScreen(top), t + c.id);
+    }
     this.comics = this.comics.filter((w) => w.age < 1.5);
     if (this.puff.phase === 'aim' && this.puff.aim) o.aimRing(this.puff.aim, this.puff.dwellProgress, t);
     if (this.puff.phase === 'cutting' && this.puff.aim) o.aimRing(this.puff.aim, 1, t);
@@ -551,6 +611,46 @@ export class App {
     this.updateHint(rdt);
   }
 
+  // ---------------- talking with the creatures ----------------
+
+  private talking = false;
+  /** Push-to-talk: record while held; on release transcribe locally and let the creature answer. */
+  async talk(down: boolean) {
+    if (down) {
+      if (this.talking) return;
+      const alive = this.creatures.filter((c) => c.alive && c.rb);
+      if (!alive.length) { this.hud.toast(tr('noCreature')); return; }
+      if (this.listener.status === 'missing') { this.hud.toast(tr('voiceMissing'), 3.5); return; }
+      if (!this.llm.available) { await this.llm.detect(new URLSearchParams(location.search).get('llm')); if (!this.llm.available) { this.hud.toast(tr('llmOffline'), 3.5); return; } }
+      if (!this.mic.enabled) await this.toggleMic();
+      if (!this.mic.source) return;
+      this.sfx.resume();
+      this.talking = true;
+      this.listener.start(this.sfx.ctx, this.mic.source);
+      this.hud.setTalking(true);
+      this.hud.toast(tr('listening'), 9);
+      return;
+    }
+    if (!this.talking) return;
+    this.talking = false;
+    this.hud.setTalking(false);
+    this.hud.toast(tr('thinking'), 2);
+    const text = await this.listener.stop(getLang() === 'fa' ? 'persian' : 'english');
+    if (!text) { this.hud.toast(this.listener.error ? this.listener.error.slice(0, 80) : '…', 2); return; }
+    this.hud.toast(`“${text}”`, 3);
+    // who are you talking to? the creature nearest your hand, else the one in the middle
+    const alive = this.creatures.filter((c) => c.alive && c.rb && !c.piece);
+    if (!alive.length) return;
+    const h = this.hands.hands[0];
+    const ref = h ? h.tip : { x: this.stage.width / 2, y: this.stage.height / 2 };
+    const target = alive.reduce((a, b) => {
+      const sa = a.screenCircle(this.stage), sb = b.screenCircle(this.stage);
+      return Math.hypot(sa.x - ref.x, sa.y - ref.y) <= Math.hypot(sb.x - ref.x, sb.y - ref.y) ? a : b;
+    });
+    target.sayHi();
+    await this.society.userSaid(text, target);
+  }
+
   // ---------------- light blade, shattering, bullet time ----------------
 
   blades = new BladeSystem();
@@ -561,7 +661,6 @@ export class App {
   private hitStopT = 0;
   private impactFlash = 0;
   private sliceCooldown = 0;
-  private slicingReal = false;
   private sizzleT = 0;
   private swooshT = 0;
   private bladeLights: THREE.PointLight[] = [];
@@ -615,19 +714,22 @@ export class App {
     for (let s = 0; s < 2; s++) if (!this.blades.blades.has(s)) this.sfx.hum(s, 0, 0);
   }
 
-  /** What the blades touch: fast swing = shatter (creatures, or real objects in the video); slow = sizzle & nudge. */
+  /**
+   * What the blades touch. Only a deliberate cut counts: the blade must have been out a moment,
+   * the swing must be fast, and it must pass through the creature's middle. A slow touch sizzles
+   * and nudges. A fast punch with a fist (no blade) smashes into shards instead.
+   */
   private bladeHits(rdt: number) {
     this.sliceCooldown -= rdt; this.sizzleT -= rdt; this.swooshT -= rdt;
-    const fast = 900 * (this.stage.height / 768);
+    const fast = 1100 * (this.stage.height / 768);
     for (const s of this.blades.swings()) {
-      if (s.speed > fast * 1.3 && this.swooshT <= 0) { this.sfx.swoosh(s.speed); this.swooshT = 0.25; }
-      let hitSomething = false;
+      if (s.speed > fast * 1.2 && this.swooshT <= 0) { this.sfx.swoosh(s.speed); this.swooshT = 0.25; }
       for (const c of [...this.creatures]) {
-        if (!c.alive || c.state === 'standing') continue;
+        if (!c.alive || c.state === 'standing' || c.piece) continue;
         const sc = c.screenCircle(this.stage);
+        const deliberate = s.speed > fast && s.armedFor > 0.35 && this.sliceCooldown <= 0;
+        if (deliberate && sweptHitsCircle(s, sc, sc.r * 0.55)) { this.slice(c, s, sc); break; }
         if (!sweptHitsCircle(s, sc, sc.r * 0.8)) continue;
-        hitSomething = true;
-        if (s.speed > fast) { this.slice(c, s, sc); break; }
         if (this.sizzleT <= 0) {
           this.sizzleT = 0.15; this.sfx.sizzle();
           c.rb?.applyImpulse({ x: s.motion.x * 1.5 * c.mass(), y: 1.2 * c.mass(), z: 0 }, true);
@@ -636,129 +738,112 @@ export class App {
           this.particles.emit({ pos: p, count: 8, colors: [s.color, '#ffffff', '#ffd27a'], speed: [2, 5], size: [0.02, 0.05], life: [0.2, 0.5], gravity: -8 });
         }
       }
-      // real objects in the video: remember where a fast slash went; judge it when the swing ends
-      const path = this.swingPaths.get(s.slot) ?? { pts: [] as V2[], active: false, slowT: 0, hitCreature: false, last: s };
-      if (s.speed > fast * 1.15) {
-        path.active = true; path.slowT = 0; path.last = { ...s, base: { ...s.base }, tip: { ...s.tip }, prevBase: { ...s.prevBase }, prevTip: { ...s.prevTip }, motion: { ...s.motion } };
-        if (hitSomething) path.hitCreature = true;
-        for (const k of [0.3, 0.5, 0.7, 0.9]) if (path.pts.length < 240) path.pts.push({ x: s.base.x + (s.tip.x - s.base.x) * k, y: s.base.y + (s.tip.y - s.base.y) * k });
-      } else if (path.active) {
-        path.slowT += rdt;
-        if (path.slowT > 0.05) {
-          if (!path.hitCreature && this.sliceCooldown <= 0 && !this.slicingReal && !this.puff.pending && this.puff.phase !== 'cutting') {
-            this.sliceCooldown = 0.6;
-            void this.sliceReal(path.pts, path.last);
-          }
-          path.pts = []; path.active = false; path.hitCreature = false;
-        }
+    }
+    // a hard punch smashes
+    for (const h of this.hands.hands) {
+      if (h.stablePose !== 'fist' || this.blades.isArmed(h.slot) || this.sliceCooldown > 0) continue;
+      const sp = Math.hypot(h.vel.x, h.vel.y);
+      if (sp < 1900 * (this.stage.height / 768)) continue;
+      for (const c of this.creatures) {
+        if (!c.alive || c.state === 'standing' || c.piece) continue;
+        const sc = c.screenCircle(this.stage);
+        if (Math.hypot(h.palm.x - sc.x, h.palm.y - sc.y) > sc.r * 0.9) continue;
+        this.smash(c, h.palm, { x: h.vel.x / sp, y: h.vel.y / sp });
+        break;
       }
-      this.swingPaths.set(s.slot, path);
     }
   }
-  private swingPaths = new Map<number, { pts: V2[]; active: boolean; slowT: number; hitCreature: boolean; last: Swing }>();
-  private probe = document.createElement('canvas');
 
-  private slice(c: Creature, s: Swing, sc: { x: number; y: number; r: number }) {
-    // the hit point: closest point on the blade to the creature's centre
+  private cake = (() => {
+    // the inside of everything is sponge cake (a little joke that makes cuts satisfying)
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = 256;
+    const g = cv.getContext('2d')!;
+    g.fillStyle = '#f3dcae'; g.fillRect(0, 0, 256, 256);
+    for (let i = 0; i < 900; i++) {
+      g.fillStyle = `rgba(${150 + Math.random() * 40},${105 + Math.random() * 30},${50 + Math.random() * 30},${0.15 + Math.random() * 0.35})`;
+      g.beginPath(); g.arc(Math.random() * 256, Math.random() * 256, 0.8 + Math.random() * 3.2, 0, Math.PI * 2); g.fill();
+    }
+    g.fillStyle = 'rgba(255,250,240,0.35)';
+    for (let i = 0; i < 300; i++) { g.beginPath(); g.arc(Math.random() * 256, Math.random() * 256, 0.6 + Math.random() * 1.5, 0, Math.PI * 2); g.fill(); }
+    const tex = new THREE.CanvasTexture(cv);
+    tex.colorSpace = THREE.SRGBColorSpace; tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    return new THREE.MeshStandardMaterial({ map: tex, roughness: 0.92 });
+  })();
+
+  /** A clean cut: two closed halves fly apart; each half lives on for a few funny seconds. */
+  private slice(c: Creature, sw: Swing, sc: { x: number; y: number; r: number }) {
+    // A fast blade can be well past the creature by the end of the frame: cut where it actually
+    // swept across the creature's centre (interpolate between the previous and current blade).
+    const side = (b: V2, t: V2) => { const dx = t.x - b.x, dy = t.y - b.y; return ((sc.x - b.x) * dy - (sc.y - b.y) * dx) / (Math.hypot(dx, dy) || 1); };
+    const d0 = side(sw.prevBase, sw.prevTip), d1 = side(sw.base, sw.tip);
+    const f = d0 !== d1 && Math.sign(d0) !== Math.sign(d1) ? d0 / (d0 - d1) : 1;
+    const lerp2 = (a: V2, b: V2) => ({ x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f });
+    const s = { ...sw, base: lerp2(sw.prevBase, sw.base), tip: lerp2(sw.prevTip, sw.tip) };
     const vx = s.tip.x - s.base.x, vy = s.tip.y - s.base.y;
     const tt = Math.max(0, Math.min(1, ((sc.x - s.base.x) * vx + (sc.y - s.base.y) * vy) / (vx * vx + vy * vy || 1)));
     const hp = { x: s.base.x + vx * tt, y: s.base.y + vy * tt };
     const hit = this.stage.screenToWorld(hp.x, hp.y, c.root.position.z);
+    // the cut plane contains the blade and the view direction
+    const bladeW = new THREE.Vector3(vx, -vy, 0).normalize();
+    const nW = new THREE.Vector3(-bladeW.y, bladeW.x, 0).normalize();
+    c.root.updateMatrixWorld(true);
+    const M = c.body.matrixWorld;
+    const pL = hit.clone().applyMatrix4(M.clone().invert());
+    const nL = nW.clone().applyMatrix3(new THREE.Matrix3().setFromMatrix4(M).transpose()).normalize();
+    const halves = sliceBody(c.shape, nL, nL.dot(pL));
+    if (!halves) { this.smash(c, hp, s.motion); return; }
     const swing = new THREE.Vector3(s.motion.x, -s.motion.y, 0).normalize();
-    const living = c.state !== 'sticker';
-    if (living) this.sfx.chirp(c.bodySize, 'scared', 0.45);
-    this.shatter.explode(c, hit, swing, living);
-    this.particles.emit({ pos: hit, count: 60, colors: [s.color, '#ffffff', '#ffd27a'], dir: swing, spread: 0.9, speed: [3, 11], size: [0.02, 0.06], life: [0.3, 0.9], gravity: -6, drag: 1.5 });
+    halves.forEach((h, i) => {
+      const spec = { ...c.spec, body: h.body, capMaterial: this.cake, growTo: undefined };
+      const piece = new Creature(spec, this.hooks);
+      piece.setScale(c.userScale);
+      piece.root.position.copy(h.centre.clone().applyMatrix4(M));
+      piece.root.quaternion.copy(c.root.quaternion);
+      this.stage.scene.add(piece.root, piece.world);
+      this.creatures.push(piece);
+      const away = nW.clone().multiplyScalar(i === 0 ? 1 : -1);
+      const vel = swing.clone().multiplyScalar(2.5).addScaledVector(away, 3.2).add(new THREE.Vector3(0, 3 + Math.random() * 2, 0.5));
+      const spin = new THREE.Vector3(rand(-2, 2), rand(-2, 2), (i === 0 ? 1 : -1) * rand(3, 6));
+      piece.spawnPiece(this.physics, vel, spin, h.hasLegs ? 'runner' : 'flopper');
+    });
+    this.sfx.chirp(c.bodySize, 'scared', 0.45);
+    this.sfx.sizzle(); this.sfx.whoosh(14);
+    this.particles.emit({ pos: hit, count: 50, colors: [s.color, '#ffffff', '#ffd27a'], dir: swing, spread: 0.7, speed: [3, 10], size: [0.02, 0.05], life: [0.3, 0.8], gravity: -6, drag: 1.5 });
+    this.particles.emit({ pos: hit, count: 40, colors: ['#f3dcae', '#e8c48a', '#fffaf0'], speed: [1, 4], size: [0.03, 0.07], life: [0.8, 1.6], shape: 1, gravity: -9 });
+    this.comics.push({ p: hp, text: pick(['SLICE!', 'SHNK!', 'ZWING!']), age: 0, rot: rand(-0.25, 0.25), color: pick(['#ff4d8b', '#38c8ff', '#e8b94a']) });
+    this.society?.event(`${c.name} was sliced in half by the human's light blade`);
+    this.remove(c, true);
+    this.startSlowmo();
+    this.sliceCooldown = 0.8;
+  }
+
+  /** A hard punch: shards, popped-off eyes and sneakers, bullet time. */
+  private smash(c: Creature, at: V2, dir: V2) {
+    const hit = this.stage.screenToWorld(at.x, at.y, c.root.position.z);
+    const swing = new THREE.Vector3(dir.x, -dir.y, 0).normalize();
+    this.sfx.chirp(c.bodySize, 'scared', 0.45);
+    this.shatter.explode(c, hit, swing, true);
     const col = '#' + c.color.getHexString();
     this.particles.emit({ pos: hit, count: 45, colors: [col, col, '#ece4d6'], speed: [1, 5], size: [0.03, 0.08], life: [0.8, 1.6], shape: 1, gravity: -9 });
     this.sfx.shatter(0.5);
-    this.comics.push({ p: hp, text: pick(['KRSH!', 'SLICE!', 'POW!', 'SHNK!', 'CRACK!']), age: 0, rot: rand(-0.25, 0.25), color: pick(['#ff4d8b', '#e8b94a', '#38c8ff', '#ff6b5a']) });
+    this.comics.push({ p: at, text: pick(['KRSH!', 'POW!', 'CRACK!']), age: 0, rot: rand(-0.25, 0.25), color: pick(['#ff4d8b', '#e8b94a', '#ff6b5a']) });
     this.remove(c, true);
     this.startSlowmo();
-    // the rest of this swing must not also cut whatever is behind
-    this.sliceCooldown = 1.4;
+    this.sliceCooldown = 1;
   }
-
-  /** Slash a real object that is not a creature yet: cut it out, then break it. */
-  private async sliceReal(path: V2[], s: Swing) {
-    // never cut the player themself (face, shoulders) out of the video
-    const onPerson = (p: V2) => {
-      if (this.source.kind !== 'camera' || !this.personMask) return false;
-      const r = this.vp.toRaw(p.x, p.y), m = this.personMask;
-      return m.data[Math.min(m.h - 1, Math.max(0, Math.floor(r.y * m.h))) * m.w + Math.min(m.w - 1, Math.max(0, Math.floor(r.x * m.w)))] > 0.4;
-    };
-    const valid = path.filter((p) => !this.creatureAt(p) && !onPerson(p) && p.x > 0 && p.y > 0 && p.x < this.stage.width && p.y < this.stage.height);
-    if (!valid.length) return;
-    // Objects stand out from the wall/table the blade mostly swept through: rank the swept points
-    // by how far their colour is from the path's median colour, keep a few well-spread ones.
-    const PW = 160, PH = 90;
-    this.probe.width = PW; this.probe.height = PH;
-    const pg = this.probe.getContext('2d', { willReadFrequently: true })!;
-    pg.drawImage(this.source.el, 0, 0, PW, PH);
-    const px = pg.getImageData(0, 0, PW, PH).data;
-    const colourAt = (p: V2) => {
-      const r = this.vp.toRaw(p.x, p.y);
-      const i = (Math.min(PH - 1, Math.max(0, Math.floor(r.y * PH))) * PW + Math.min(PW - 1, Math.max(0, Math.floor(r.x * PW)))) * 4;
-      return [px[i], px[i + 1], px[i + 2]];
-    };
-    const cols = valid.map(colourAt);
-    const med = [0, 1, 2].map((ch) => cols.map((c) => c[ch]).sort((a, b) => a - b)[cols.length >> 1]);
-    const ranked = valid.map((p, i) => ({ p, d: Math.hypot(cols[i][0] - med[0], cols[i][1] - med[1], cols[i][2] - med[2]) }))
-      .filter((x) => x.d > 22).sort((a, b) => b.d - a.d);
-    const along: V2[] = [];
-    for (const r of ranked) {
-      if (along.length >= 5) break;
-      if (along.every((q) => Math.hypot(q.x - r.p.x, q.y - r.p.y) > 40)) along.push(r.p);
-    }
-    if (!along.length) return;
-    this.slicingReal = true;
-    this.hitStopT = 0.3; // hit-stop while the cutout model runs
-    try {
-      await this.nextFrame();
-      // cut at the candidate points; keep object-sized results, up to two different objects per swing
-      const found: { r: BuildResult & { ok: true }; size: number }[] = [];
-      for (const p of along) {
-        const r = await this.cutAt(p, false);
-        if (!r.ok) continue;
-        const size = Math.max(...r.spec.contour.map((q) => Math.abs(q.x)), ...r.spec.contour.map((q) => Math.abs(q.y))) * 2;
-        if (size > this.stage.halfH * 1.3) continue; // the wall or the table, not an object
-        if (found.some((f) => f.r.spec.at.distanceTo(r.spec.at) < Math.min(f.size, size) * 0.5)) continue; // same object again
-        found.push({ r, size });
-      }
-      found.sort((a, b) => a.size - b.size);
-      for (const [i, { r }] of found.slice(0, 2).entries()) {
-        if (i > 0) await new Promise((res) => setTimeout(res, 90)); // ba-dum: a beat between breaks
-        this.breakReal(r, s);
-      }
-    } finally {
-      this.slicingReal = false;
-    }
-  }
-
-  /** A real object from the video, smashed: it leaves its spot and flies apart as shards. */
-  private breakReal(r: BuildResult & { ok: true }, s: Swing) {
-    const c = new Creature(r.spec, this.hooks);
-    this.stage.scene.add(c.root, c.world);
-    this.creatures.push(c);
-    if (r.extra.patch) { this.patches.set(c, r.extra.patch); this.redrawPatches(); }
-    if (r.extra.floorY !== undefined) this.setFloor(r.extra.floorY);
-    c.inflate = 0.28; // gives the shell pieces some thickness
-    c.update(0, this.gameTime, this.physics, this.stage);
-    this.slice(c, s, c.screenCircle(this.stage));
-  }
-
   private tickBody(dt: number, t: number) {
     this.personT -= dt;
     if (this.personT <= 0) {
       this.personT = 1 / 20;
       if (this.body.simBody) this.body.setPersonMask(null, this.vp);
-      else if (this.vision.person && this.source.kind === 'camera') {
-        const g = this.personCanvas.getContext('2d')!;
-        g.drawImage(this.source.el, 0, 0, this.personCanvas.width, this.personCanvas.height);
-        try { this.body.setPersonMask(this.vision.segmentPerson(this.personCanvas, performance.now()), this.vp); }
-        catch (e) { this.lastError = String(e); }
+      else if (this.source.kind === 'camera') {
+        this.vision.pumpPerson(this.source.el);
+        this.vision.pumpFace(this.source.el);
+        this.body.setPersonMask(this.vision.personMask, this.vp);
       }
     }
+    this.body.look = { src: this.source.kind === 'camera' ? this.source.el : null, face: this.vision.face, vw: this.source.width, vh: this.source.height };
     this.body.update(dt, this.blow > 0.2 ? this.blow : 0);
     this.stage.render(t, false);
     this.overlay.clear();

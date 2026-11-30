@@ -1,20 +1,18 @@
 import * as THREE from 'three';
 import { RAPIER, type Physics } from '../world/physics';
 import type { Stage } from '../world/stage';
-import { clamp, damp, rand, type V2 } from '../util/math';
-import { inflate, placeAnatomy, type Anatomy, type InflateResult } from './inflate';
+import { clamp, damp, rand } from '../util/math';
+import type { Anatomy } from './inflate';
+import type { BodyData } from './body';
 import { Limb } from './limbs';
 import { makeName } from './names';
 
 export type CreatureState = 'sticker' | 'standing' | 'alive' | 'grabbed' | 'flying' | 'dizzy' | 'recover' | 'dead';
 
 export interface CreatureSpec {
-  /** Outline in world units (y up), centred on (0, 0). */
-  contour: V2[];
-  /** Real holes (mug handle, ring) in the same frame. */
-  holes?: V2[][];
+  /** Mesh + anatomy, built in the vision worker (objects) or on the main thread (drawings). */
+  body: BodyData;
   texture: THREE.Texture;
-  uvOf: (x: number, y: number) => [number, number];
   /** World position of the outline centre (on the z = 0 plane). */
   at: THREE.Vector3;
   color: THREE.Color;
@@ -23,6 +21,10 @@ export interface CreatureSpec {
   thumb: HTMLCanvasElement;
   /** Scale reached when fully inflated (objects start at their real size). */
   growTo?: number;
+  /** Material for a cut face (halves of a sliced creature). */
+  capMaterial?: THREE.Material;
+  /** What the object is (from the on-device classifier), for its persona. */
+  label?: string;
 }
 
 /** Events a creature reports to the app (sounds, particles, UI). */
@@ -77,7 +79,7 @@ export class Creature {
   readonly root = new THREE.Group();
   readonly visual = new THREE.Group();
   readonly body: THREE.Mesh;
-  readonly shape: InflateResult;
+  readonly shape: BodyData;
   readonly anatomy: Anatomy;
   readonly color: THREE.Color;
   readonly spec: CreatureSpec;
@@ -114,6 +116,17 @@ export class Creature {
   grabTarget = new THREE.Vector3();
   twist = 0;
   private brainT = 0;
+  /** Desired walking velocity (x, z) applied in preStep(). */
+  desired = new THREE.Vector2();
+  /** Current idle behaviour. */
+  emote: { kind: 'none' | 'look' | 'dance' | 'stretch' | 'sleep' | 'cower' | 'chat'; t: number } = { kind: 'none', t: 0 };
+  private idleT = 0;
+  private flinchCd = 0;
+  private walkPhase = 0;
+  /** Soft-body secondary motion: offset + velocity of the visual relative to the physics body. */
+  private jel = { p: new THREE.Vector3(), v: new THREE.Vector3() };
+  /** Another creature this one is chatting with (set by the society/chat layer). */
+  chatWith: Creature | null = null;
   private walkTarget = new THREE.Vector3();
   private walking = false;
   private yaw = 0;
@@ -141,14 +154,15 @@ export class Creature {
     this.spec = spec;
     this.hooks = hooks;
     this.color = spec.color.clone();
-    this.shape = inflate(spec.contour, { uvOf: spec.uvOf, roundness: 0.8, backScale: 0.85, profilePower: 2.6, holes: spec.holes });
-    this.anatomy = placeAnatomy(this.shape);
+    this.shape = spec.body;
+    this.anatomy = spec.body.anatomy;
 
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(this.shape.positions, 3));
     geo.setAttribute('uv', new THREE.BufferAttribute(this.shape.uvs, 2));
     geo.setIndex(new THREE.BufferAttribute(this.shape.indices, 1));
-    geo.computeVertexNormals();
+    if (this.shape.normals) geo.setAttribute('normal', new THREE.BufferAttribute(this.shape.normals, 3));
+    else geo.computeVertexNormals();
     geo.computeBoundingSphere();
 
     // Part of the photo is kept "unlit" (emissive) so the creature keeps the real object's look;
@@ -168,7 +182,13 @@ export class Creature {
           transformed -= objectNormal * uPoke.w * exp(-pd*pd / 0.05) * step(0.0, position.z);`);
     };
     this.setPhotoMix(0.88);
-    this.body = new THREE.Mesh(geo, this.mat);
+    // a cut creature shows its inside on the cut face (second material group)
+    const cap = this.shape.capStart;
+    if (cap !== undefined && cap < this.shape.indices.length) {
+      geo.addGroup(0, cap, 0);
+      geo.addGroup(cap, this.shape.indices.length - cap, 1);
+    }
+    this.body = new THREE.Mesh(geo, cap !== undefined ? [this.mat, spec.capMaterial ?? this.mat] : this.mat);
     this.body.castShadow = true;
     this.body.receiveShadow = true;
     this.visual.add(this.body);
@@ -182,7 +202,7 @@ export class Creature {
     pupilGeo.rotateX(Math.PI / 2);
     const domeGeo = new THREE.SphereGeometry(R * 0.98, 40, 20, 0, Math.PI * 2, 0, Math.PI / 2);
     domeGeo.rotateX(Math.PI / 2);
-    for (const e of this.anatomy.eyes) {
+    for (const [ei, e] of this.anatomy.eyes.entries()) {
       const group = new THREE.Group();
       const base = new THREE.Mesh(baseGeo, EYE_BASE_MAT);
       const pupil = new THREE.Mesh(pupilGeo, PUPIL_MAT);
@@ -193,10 +213,8 @@ export class Creature {
       group.add(base, pupil, dome);
       this.visual.add(group);
       // surface slope at the eye (for orientation)
-      const h = 0.02;
-      const gx = (this.shape.heightAt(e.x + h, e.y) - this.shape.heightAt(e.x - h, e.y)) / (2 * h);
-      const gy = (this.shape.heightAt(e.x, e.y + h) - this.shape.heightAt(e.x, e.y - h)) / (2 * h);
-      this.eyes.push({ group, pupil, base: new THREE.Vector3(e.x, e.y, e.z), grad: new THREE.Vector2(gx, gy), p: new THREE.Vector2(), v: new THREE.Vector2() });
+      const gr = this.shape.eyeGrads[ei] ?? { x: 0, y: 0 };
+      this.eyes.push({ group, pupil, base: new THREE.Vector3(e.x, e.y, e.z), grad: new THREE.Vector2(gr.x, gr.y), p: new THREE.Vector2(), v: new THREE.Vector2() });
     }
     // mouth: a closed smile, or an open mouth with a tongue when excited
     this.smile = new THREE.Mesh(new THREE.TorusGeometry(R * 0.42, R * 0.07, 8, 28, Math.PI * 0.8), SMILE_MAT);
@@ -246,7 +264,31 @@ export class Creature {
     const b = this.shape.bounds;
     return Math.max(b.maxX - b.minX, b.maxY - b.minY) * this.userScale;
   }
-  private get footDrop() { return -(this.shape.bounds.minY + 0.02) + this.anatomy.legLen * 0.92; }
+  private get footDrop() { return -(this.shape.bounds.minY + 0.02) + (this.anatomy.hips.length ? this.anatomy.legLen * 0.92 : 0); }
+
+  /** Pieces of a sliced creature live a short, dramatic life. */
+  life = Infinity;
+  /** 'runner': the half with legs panics and runs; 'flopper': the half with eyes lies there, confused. */
+  piece: 'runner' | 'flopper' | null = null;
+  private panicT = 0;
+
+  /** Bring a slice of a creature to life immediately, flying apart from the cut. */
+  spawnPiece(physics: Physics, vel: THREE.Vector3, spin: THREE.Vector3, mode: 'runner' | 'flopper') {
+    this.piece = mode;
+    this.inflate = 1; this.body.scale.z = 1; this.grow = 1;
+    this.limbs.visible = true;
+    this.life = mode === 'runner' ? 7 : 8;
+    this.panicT = mode === 'runner' ? 4.5 : 0;
+    const p = this.root.position, q = this.root.quaternion;
+    this.rb = physics.world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setTranslation(p.x, p.y, p.z)
+      .setRotation({ x: q.x, y: q.y, z: q.z, w: q.w }).setLinearDamping(0.15).setAngularDamping(1.0).setCcdEnabled(true));
+    this.buildCollider(physics);
+    this.rb.setLinvel(vel, true);
+    this.rb.setAngvel(spin, true);
+    this.setState('flying');
+    this.impactSpeed = 0;
+    if (mode === 'runner') this.pace = 2.6;
+  }
   get alive() { return this.state !== 'sticker' && this.state !== 'dead'; }
 
   setState(s: CreatureState) { if (s !== this.state) { this.state = s; this.stateT = 0; } }
@@ -273,7 +315,7 @@ export class Creature {
     this.rb = physics.world.createRigidBody(desc);
     this.buildCollider(physics);
     this.rb.setEnabledRotations(false, false, false, true);
-    this.rb.setLinvel({ x: 0, y: 2.8, z: 0.3 }, true);
+    this.rb.setLinvel({ x: 0, y: 4.2, z: 0.3 }, true);
     this.setState('alive');
     this.brainT = rand(0.6, 1.4);
     this.hooks.onChirp(this, 'hello');
@@ -291,9 +333,9 @@ export class Creature {
     const drop = this.footDrop * s;
     for (const h of this.anatomy.hips) for (const dz of [-0.1, 0.18]) pts.push(h.x * s, -drop, dz * s);
     const desc = RAPIER.ColliderDesc.convexHull(new Float32Array(pts)) ?? RAPIER.ColliderDesc.ball(this.bodySize * 0.4);
-    // low friction: walking is driven by velocity (the legs animate the steps), and high friction
-    // would fight it between frames
-    desc.setDensity(1).setFriction(0.22).setRestitution(0.3);
+    // real friction (no ice-skating on landings); walking is applied every physics substep in
+    // preStep(), so friction never fights it
+    desc.setDensity(1).setFriction(0.75).setRestitution(0.22);
     this.col = physics.world.createCollider(desc, this.rb);
     this.colScale = s;
   }
@@ -312,8 +354,44 @@ export class Creature {
     this.hooks.onChirp(this, 'giggle');
     if (this.rb && this.state === 'alive') {
       const dir = Math.sign(this.root.position.x - worldPoint.x) || 1;
-      this.rb.applyImpulse({ x: dir * 1.5 * this.mass(), y: 3 * this.mass(), z: 0 }, true);
+      this.rb.applyImpulse({ x: dir * 2 * this.mass(), y: 4.6 * this.mass(), z: 0 }, true);
     }
+    this.emote = { kind: 'none', t: 0 };
+  }
+
+  /** Called every physics substep: walking velocity is applied here so friction can't fight it. */
+  preStep() {
+    // friction depends on what the legs do: grippy when standing/landing, slippery while the legs
+    // are stepping (the stepping itself provides the traction we fake with velocity)
+    const walking = this.state === 'alive' && this.grounded && this.desired.lengthSq() > 0.0025;
+    const mu = walking ? 0.04 : 0.75;
+    if (this.col && this.friction !== mu) { this.col.setFriction(mu); this.friction = mu; }
+    if (!this.rb || this.state !== 'alive' || !this.grounded) return;
+    const v = this.rb.linvel();
+    const k = walking ? 0.5 : 0.25;
+    this.rb.setLinvel({ x: v.x + (this.desired.x - v.x) * k, y: v.y, z: v.z + (this.desired.y - v.z) * k }, true);
+  }
+  private friction = 0.75;
+
+  /**
+   * What the creature perceives about the nearest hand, set by the app each frame:
+   * distance in body radii, hand speed (px/s), and its pose.
+   */
+  sense(near: number, speed: number, pose: string) {
+    if (this.state !== 'alive') return;
+    this.flinchCd -= 1 / 60;
+    if (near < 2.4 && speed > 1300 && this.flinchCd <= 0) {
+      // something big is coming fast: flinch and hop away
+      this.flinchCd = 1.2;
+      this.squashV -= 6;
+      this.hooks.onChirp(this, 'scared');
+      if (this.rb && this.grounded) this.rb.applyImpulse({ x: (Math.random() < 0.5 ? -1 : 1) * 2.2 * this.mass(), y: 5.5 * this.mass(), z: 0.5 * this.mass() }, true);
+      this.emote = { kind: 'none', t: 0 };
+    } else if (pose === 'fist' && near < 2.6) {
+      if (this.emote.kind !== 'cower') { this.emote = { kind: 'cower', t: 1.2 }; this.hooks.onChirp(this, 'scared'); }
+      else this.emote.t = Math.max(this.emote.t, 0.4);
+    }
+    this.idleT = near < 3 ? 0 : this.idleT;
   }
 
   mass() { return this.rb ? this.rb.mass() : 1; }
@@ -405,6 +483,7 @@ export class Creature {
       return;
     }
     if (!this.rb) return;
+    this.life -= dt; // pieces of a sliced creature expire in any state
     this.setPhotoMix(0.38);
     if (this.colDirty > 0) {
       this.colDirty -= dt;
@@ -486,8 +565,28 @@ export class Creature {
     this.squash += this.squashV * dt;
     const fall = this.state === 'flying' ? clamp(Math.abs(vel.y) * 0.015, 0, 0.18) : 0;
     const sq = clamp(this.squash * 0.06, -0.35, 0.35);
-    const breathe = this.state === 'alive' ? Math.sin(t * 3 + this.id) * 0.012 : 0;
-    this.visual.scale.set(s * (1 - sq * 0.6 - fall * 0.5) * this.deform.x, s * (1 + sq + fall + breathe) * this.deform.y, s * (1 - sq * 0.6));
+    const sleeping = this.emote.kind === 'sleep';
+    const breathe = this.state === 'alive' ? Math.sin(t * (sleeping ? 1.6 : 3) + this.id) * (sleeping ? 0.03 : 0.012) : 0;
+    const stretch = this.emote.kind === 'stretch' ? Math.sin((1 - this.emote.t / 1.3) * Math.PI) * 0.14 : 0;
+    const cower = this.emote.kind === 'cower' ? 0.12 : 0;
+    this.visual.scale.set(
+      s * (1 - sq * 0.6 - fall * 0.5 - stretch * 0.3 + cower * 0.5) * this.deform.x,
+      s * (1 + sq + fall + breathe + stretch - cower) * this.deform.y,
+      s * (1 - sq * 0.6));
+
+    // soft-body secondary motion: the body lags behind accelerations and wobbles back
+    const accLocal = this.accel.clone().applyQuaternion(this.root.quaternion.clone().invert());
+    if (accLocal.length() > 60) accLocal.setLength(60);
+    const J = this.jel, size = this.bodySize;
+    J.v.addScaledVector(J.p, -240 * dt).addScaledVector(J.v, -11 * dt).addScaledVector(accLocal, -0.0016 * size * dt * 60);
+    J.p.addScaledVector(J.v, dt);
+    if (J.p.length() > size * 0.12) J.p.setLength(size * 0.12);
+    // bouncy stride: a little hop per step, leaning into the walk
+    const spd = Math.hypot(this.desired.x, this.desired.y);
+    const bounce = this.state === 'alive' && this.grounded && spd > 0.1 ? Math.abs(Math.sin(this.walkPhase * Math.PI)) * size * 0.05 : 0;
+    const dance = this.emote.kind === 'dance' ? Math.abs(Math.sin(t * 7)) * size * 0.06 : 0;
+    this.visual.position.set(J.p.x, J.p.y + bounce + dance, J.p.z);
+    this.visual.rotation.set(J.p.z * 1.4 + (spd > 0.1 ? 0.08 : 0), 0, -J.p.x * 1.6 - this.desired.x * 0.04);
 
     if (this.stars.visible) {
       const top = this.shape.bounds.maxY * s + 0.18;
@@ -528,52 +627,97 @@ export class Creature {
     const q = this.rb.rotation();
     this.recoverFrom.set(q.x, q.y, q.z, q.w);
     this.rb.setEnabledRotations(false, false, false, true);
-    this.rb.applyImpulse({ x: 0, y: 3.2 * this.mass(), z: 0 }, true);
+    this.rb.applyImpulse({ x: 0, y: 4.6 * this.mass(), z: 0 }, true);
     this.setState('recover');
     this.impactSpeed = 0;
   }
 
+  /** A goal set from outside (the society layer): walk here. Cleared on arrival. */
+  goal: THREE.Vector3 | null = null;
+  /** Speed multiplier (panic run, excitement). */
+  pace = 1;
+
   private brain(dt: number, t: number, stage: Stage) {
     if (!this.rb) return;
     const p = this.rb.translation();
-    const v = this.rb.linvel();
+    if (this.piece === 'flopper') {
+      // no legs: lie there, eyes darting around, mouth open in disbelief
+      this.desired.set(0, 0);
+      if (this.emote.kind !== 'look') this.emote = { kind: 'look', t: 99 };
+      this.yaw += (Math.sin(t * 2.3 + this.id) * 0.4 - this.yaw) * damp(3, dt);
+      this.rb.setRotation(this.tmpQ.setFromEuler(new THREE.Euler(0, this.yaw, Math.sin(t * 9) * 0.05)), true);
+      return;
+    }
+    if (this.panicT > 0) {
+      // the legs run around in a panic, changing direction every moment
+      this.panicT -= dt;
+      this.brainT -= dt;
+      if (this.brainT <= 0 || !this.goal) {
+        this.brainT = rand(0.35, 0.8);
+        this.goal = new THREE.Vector3(clamp(p.x + rand(-2.5, 2.5), -stage.halfW + 0.6, stage.halfW - 0.6), 0, clamp(p.z + rand(-1.5, 1.5), -1.6, 1.6));
+        if (Math.random() < 0.4) this.hooks.onChirp(this, 'scared');
+      }
+      if (this.panicT <= 0) { this.goal = null; this.pace = 1; this.emote = { kind: 'sleep', t: 99 }; }
+    }
     this.brainT -= dt;
+    this.idleT += dt;
+    if (this.emote.t > 0) { this.emote.t -= dt; if (this.emote.t <= 0) this.emote = { kind: 'none', t: 0 }; }
+    const busy = this.emote.kind === 'dance' || this.emote.kind === 'stretch' || this.emote.kind === 'cower' || this.emote.kind === 'sleep';
     if (this.callTarget) {
       this.walkTarget.set(clamp(this.callTarget.x, -stage.halfW + 0.8, stage.halfW - 0.8), 0, clamp(this.callTarget.z, -1.5, 1.5));
       this.walking = Math.abs(this.walkTarget.x - p.x) > 0.5;
-    } else if (this.brainT <= 0) {
-      this.brainT = rand(1.5, 4.5);
-      this.walking = Math.random() < 0.65;
-      this.walkTarget.set(rand(-stage.halfW + 1, stage.halfW - 1), 0, rand(-1.4, 1.6));
-      if (Math.random() < 0.25) this.hooks.onChirp(this, 'happy');
-      if (this.grounded && Math.random() < 0.18) this.rb.applyImpulse({ x: 0, y: rand(3, 5) * this.mass(), z: 0 }, true);
+      if (this.emote.kind === 'sleep') this.emote = { kind: 'none', t: 0 };
+    } else if (this.goal) {
+      this.walkTarget.set(clamp(this.goal.x, -stage.halfW + 0.6, stage.halfW - 0.6), 0, clamp(this.goal.z, -1.8, 1.8));
+      this.walking = true;
+    } else if (this.brainT <= 0 && !busy && !this.chatWith) {
+      // idle life: wander, look around, dance a little, stretch, nap when nobody plays
+      this.brainT = rand(1.8, 4.8);
+      const r = Math.random();
+      if (this.idleT > 25 && r < 0.5) { this.emote = { kind: 'sleep', t: rand(6, 12) }; this.walking = false; }
+      else if (r < 0.5) {
+        this.walking = true;
+        this.walkTarget.set(rand(-stage.halfW + 1, stage.halfW - 1), 0, rand(-1.4, 1.6));
+      } else if (r < 0.65) { this.walking = false; this.emote = { kind: 'look', t: rand(1.5, 3) }; }
+      else if (r < 0.77) { this.walking = false; this.emote = { kind: 'dance', t: rand(2, 3.5) }; this.hooks.onChirp(this, 'happy'); }
+      else if (r < 0.85) { this.walking = false; this.emote = { kind: 'stretch', t: 1.3 }; }
+      else if (this.grounded) { this.rb.applyImpulse({ x: 0, y: rand(5, 7) * this.mass(), z: 0 }, true); this.hooks.onChirp(this, 'happy'); }
     }
     let vx = 0, vz = 0;
-    if (this.walking) {
+    if (this.walking && !busy) {
       const dx = this.walkTarget.x - p.x, dz = this.walkTarget.z - p.z;
       const d = Math.hypot(dx, dz);
-      if (d < 0.25) this.walking = false;
+      if (d < 0.25) { this.walking = false; if (this.goal) this.goal = null; }
       else {
-        const sp = 1.4 / Math.pow(this.userScale, 0.25) * (this.callTarget ? 1.5 : 1);
-        vx = (dx / d) * sp; vz = (dz / d) * sp;
+        const sp = (1.5 / Math.pow(this.userScale, 0.25)) * (this.callTarget ? 1.5 : 1) * this.pace;
+        // ease in/out of the target instead of stopping dead
+        const ease = Math.min(1, d / 0.6);
+        vx = (dx / d) * sp * ease; vz = (dz / d) * sp * ease;
       }
     }
-    if (this.grounded) {
-      const k = damp(14, dt);
-      this.rb.setLinvel({ x: v.x + (vx - v.x) * k, y: v.y, z: v.z + (vz - v.z) * k }, true);
+    if (this.chatWith && this.chatWith.alive) {
+      // face whoever we're talking to
+      const o = this.chatWith.root.position;
+      vx = 0; vz = 0; this.walking = false;
+      this.yaw += (clamp((o.x - p.x) * 0.4, -0.6, 0.6) - this.yaw) * damp(4, dt);
     }
-    const yawTarget = clamp(vx * 0.28, -0.55, 0.55);
-    this.yaw += (yawTarget - this.yaw) * damp(5, dt);
-    const waddle = this.walking && this.grounded ? Math.sin(t * 14) * 0.06 : 0;
+    this.desired.set(vx, vz);
+    const speed = Math.hypot(vx, vz);
+    // stride-synced gait phase (drives the bounce, legs and arm swing)
+    this.walkPhase += (speed * dt) / Math.max(0.15, this.anatomy.legLen * this.userScale * 0.9);
+    let yawTarget = clamp(vx * 0.28, -0.55, 0.55);
+    if (this.emote.kind === 'look') yawTarget = Math.sin(t * 1.3 + this.id) * 0.6;
+    if (this.emote.kind === 'dance') yawTarget = Math.sin(t * 7) * 0.35;
+    if (!this.chatWith) this.yaw += (yawTarget - this.yaw) * damp(5, dt);
+    const waddle = speed > 0.1 && this.grounded ? Math.sin(this.walkPhase * Math.PI) * 0.07 : this.emote.kind === 'dance' ? Math.sin(t * 7) * 0.12 : 0;
     this.rb.setRotation(this.tmpQ.setFromEuler(new THREE.Euler(0, this.yaw, waddle)), true);
   }
-
   private updateFace(dt: number, t: number) {
     const inflZ = this.body.scale.z;
     this.blinkT -= dt;
     if (this.blinkT <= 0) { this.blink = 0.12; this.blinkT = rand(2.5, 6); }
     this.blink = Math.max(0, this.blink - dt);
-    const lid = this.blink > 0 ? 0.15 : 1;
+    const lid = this.emote.kind === 'sleep' ? 0.1 : this.blink > 0 ? 0.15 : 1;
     const dizzy = this.state === 'dizzy';
     const R = this.anatomy.eyeR;
     const localLook = this.visual.worldToLocal(this.look.clone());
@@ -600,14 +744,17 @@ export class Creature {
       e.pupil.position.set(e.p.x * R * 0.42, e.p.y * R * 0.42, R * 0.11);
     }
     const m = this.anatomy.mouth;
-    const want = this.state === 'grabbed' || this.state === 'flying' ? 1 : this.state === 'dizzy' ? 0.6 : this.state === 'standing' ? 0.8 : 0;
-    this.mouthOpen += (want - this.mouthOpen) * damp(10, dt);
+    const want = this.state === 'grabbed' || this.state === 'flying' || this.piece === 'flopper' ? 1 : this.state === 'dizzy' ? 0.6 : this.state === 'standing' ? 0.8 : 0;
+    this.talkT = Math.max(0, this.talkT - dt);
+    const speaking = this.talkT > 0 ? 0.35 + 0.65 * Math.abs(Math.sin(t * 15 + Math.sin(t * 4) * 2)) : 0;
+    this.mouthOpen += (Math.max(want, speaking) - this.mouthOpen) * damp(this.talkT > 0 ? 25 : 10, dt);
     const mz = m.z * inflZ + 0.012;
     this.smile.position.set(m.x, m.y + R * 0.12, mz);
     this.mouthOpenMesh.position.set(m.x, m.y + R * 0.1, mz);
     this.mouthOpenMesh.scale.set(0.8 + this.mouthOpen * 0.3, Math.max(0.01, this.mouthOpen), 1);
-    this.smile.visible = show && this.mouthOpen < 0.35;
-    this.mouthOpenMesh.visible = show && this.mouthOpen >= 0.35;
+    const mouth = this.shape.hasMouth !== false;
+    this.smile.visible = mouth && show && this.mouthOpen < 0.35;
+    this.mouthOpenMesh.visible = mouth && show && this.mouthOpen >= 0.35;
   }
 
   private updateLimbs(dt: number, t: number) {
@@ -623,6 +770,8 @@ export class Creature {
     const bendFwd = new THREE.Vector3(0, 0, 1).applyQuaternion(this.root.quaternion);
     const facing = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, this.yaw, 0));
 
+    this.legs.forEach((l, i) => { l.group.visible = i < a.hips.length; });
+    this.arms.forEach((l, i) => { l.group.visible = i < a.shoulders.length; });
     a.hips.forEach((h, i) => {
       const hip = this.visual.localToWorld(new THREE.Vector3(h.x, h.y, 0));
       const foot = this.feet[i];
@@ -650,7 +799,7 @@ export class Creature {
           const k = Math.min(1, foot.t);
           foot.planted.lerpVectors(foot.from, foot.to, k);
           foot.planted.y = foot.from.y + (foot.to.y - foot.from.y) * k + Math.sin(k * Math.PI) * legLen * 0.3;
-          if (k >= 1) { foot.stepping = false; foot.planted.y = foot.to.y; this.hooks.onStep(this); }
+          if (k >= 1) { foot.stepping = false; foot.planted.y = foot.to.y; this.squashV -= 0.9; this.hooks.onStep(this); }
         }
         target = foot.planted.clone();
         target.y += this.legs[i].radius * s * 1.9; // ankle sits above the sole
@@ -662,11 +811,25 @@ export class Creature {
       const root = this.visual.localToWorld(new THREE.Vector3(sh.x, sh.y, 0.02));
       const L = a.armLen;
       let hand: THREE.Vector3;
-      if (this.state === 'grabbed' || this.state === 'flying') {
+      if (this.state === 'grabbed' || this.state === 'flying' || this.panicT > 0) {
         const f = Math.sin(t * 24 + i * 2) * 0.35;
         hand = new THREE.Vector3(sh.x + sh.side * L * 0.55, sh.y + L * (0.7 + f), 0.15);
       } else if (this.state === 'dizzy') {
         hand = new THREE.Vector3(sh.x + sh.side * L * 0.8, sh.y - L * 0.4, 0.1);
+      } else if (this.emote.kind === 'cower') {
+        // hands over the head
+        hand = new THREE.Vector3(sh.x * 0.3, sh.y + L * 0.9, 0.25);
+      } else if (this.emote.kind === 'dance') {
+        const up = Math.sin(t * 7 + i * Math.PI);
+        hand = new THREE.Vector3(sh.x + sh.side * L * 0.5, sh.y + L * (0.3 + up * 0.55), 0.15);
+      } else if (this.emote.kind === 'stretch') {
+        hand = new THREE.Vector3(sh.x + sh.side * L * 0.3, sh.y + L * 0.95, 0.05);
+      } else if (this.emote.kind === 'sleep') {
+        hand = new THREE.Vector3(sh.x + sh.side * L * 0.2, sh.y - L * 0.85, 0.2);
+      } else if (this.chatWith) {
+        // talking with the hands
+        const g = Math.sin(t * 5 + i * 2) * 0.25;
+        hand = new THREE.Vector3(sh.x + sh.side * L * 0.55, sh.y - L * 0.2 + g * L, 0.3);
       } else if (this.wave > 0 && sh.side === 1) {
         hand = new THREE.Vector3(sh.x + L * 0.45 + Math.sin(t * 16) * L * 0.25, sh.y + L * 0.75, 0.2 + Math.sin(t * 16) * 0.05);
       } else {
@@ -681,6 +844,10 @@ export class Creature {
   }
 
   sayHi() { this.wave = 1.6; this.hooks.onChirp(this, 'hello'); }
+
+  private talkT = 0;
+  /** Animate the mouth as if speaking for a while. */
+  talk(seconds: number) { this.talkT = Math.max(this.talkT, seconds); }
 
   /** Parts that pop off when shattered. */
   eyeGroups() { return this.eyes.map((e) => ({ group: e.group, radius: this.anatomy.eyeR, pupil: e.pupil })); }

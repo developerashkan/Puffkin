@@ -20,7 +20,9 @@ export interface PuffHost {
 }
 
 const DWELL = 0.85;
-const INFLATE_RATE = 0.55; // full strength blow ≈ 1.8 s
+// One or two short puffs are enough: nobody should run out of breath to make a creature.
+const INFLATE_RATE = 1.5;   // per second at a moderate blow (strength ≥ 0.55 counts as full)
+const PUFF_KICK = 0.22;     // every new puff (blow onset) gives an instant boost
 
 /**
  * Creation flow. Object: point (or click) → cut out → sticker → blow → alive.
@@ -36,6 +38,7 @@ export class PuffMode {
   private notPointT = 0;
   private cooldown = 0;
   private fistT = 0;
+  private wasBlowing = false;
 
   constructor(private host: PuffHost) {}
 
@@ -94,9 +97,11 @@ export class PuffMode {
       // fist held = cancel
       if (hands.some((h) => h.stablePose === 'fist')) this.fistT += dt; else this.fistT = 0;
       if (this.fistT > 1.0) { this.fistT = 0; this.cancel(); return; }
-      if (blow > 0.08) c.inflate = Math.min(1, c.inflate + blow * INFLATE_RATE * dt);
-      else c.inflate = Math.max(0.04, c.inflate - dt * 0.015);
-      if (blow > 0.08) c.jiggle(blow * dt * 2);
+      const blowing = blow > 0.06;
+      if (blowing && !this.wasBlowing) c.inflate = Math.min(1, c.inflate + PUFF_KICK);
+      if (blowing) c.inflate = Math.min(1, c.inflate + Math.min(1, blow / 0.55) * INFLATE_RATE * dt);
+      this.wasBlowing = blowing;
+      if (blowing) c.jiggle(blow * dt * 2);
       this.host.inflateSound(c.inflate, blow);
       if (c.inflate >= 1) {
         this.host.stopInflateSound();

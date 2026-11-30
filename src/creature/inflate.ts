@@ -23,6 +23,11 @@ export interface InflateOptions {
   profilePower?: number;
   /** Real holes in the shape (e.g. a mug handle), as closed loops. */
   holes?: V2[][];
+  /**
+   * Optional 0..1 relief (e.g. from a monocular depth map): parts nearer the camera bulge more,
+   * recessed parts stay flatter, so the body follows the real object's 3D form.
+   */
+  relief?: (x: number, y: number) => number;
 }
 
 export interface InflateResult {
@@ -143,8 +148,10 @@ export function inflate(contourIn: readonly V2[], opts: InflateOptions): Inflate
   const positions = new Float32Array(total * 3);
   const uvs = new Float32Array(total * 2);
   const heights = new Float32Array(total);
+  const relief = opts.relief;
   for (let i = 0; i < P; i++) {
-    const h = i < n ? 0 : profile(dists[i]);
+    let h = i < n ? 0 : profile(dists[i]);
+    if (relief && i >= n) h *= 0.45 + 0.75 * Math.max(0, Math.min(1, relief(pts[i].x, pts[i].y)));
     heights[i] = h;
     positions[3 * i] = pts[i].x; positions[3 * i + 1] = pts[i].y; positions[3 * i + 2] = h * maxHeight;
     const [u, v] = opts.uvOf(pts[i].x, pts[i].y);
@@ -170,7 +177,7 @@ export function inflate(contourIn: readonly V2[], opts: InflateOptions): Inflate
     positions, uvs, indices, heights, rimCount: n, frontCount: P, maxDist, maxHeight,
     bounds: { minX, maxX, minY, maxY }, contour,
     distAt,
-    heightAt: (x, y) => profile(distAt(x, y)) * maxHeight,
+    heightAt: (x, y) => profile(distAt(x, y)) * maxHeight * (relief ? 0.45 + 0.75 * Math.max(0, Math.min(1, relief(x, y))) : 1),
   };
 }
 

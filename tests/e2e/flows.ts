@@ -102,13 +102,13 @@ export async function twoHandStretch(id: number) {
 export async function overStretchPops(id: number) {
   await until(() => creature(id).state === 'alive', 10000);
   const c = creature(id);
-  const patches0 = app().patches.size;
+  const patches0 = (app() as any).holes.size;
   hand(0, c.screen.x - 20, c.screen.y, 'open'); hand(1, c.screen.x + 20, c.screen.y, 'open'); await hold(350);
   hand(0, c.screen.x - 20, c.screen.y, 'pinch'); hand(1, c.screen.x + 20, c.screen.y, 'pinch'); await hold(300);
   for (let k = 1; k <= 14; k++) { hand(0, c.screen.x - 20 - k * 25, c.screen.y, 'pinch'); hand(1, c.screen.x + 20 + k * 25, c.screen.y, 'pinch'); await hold(60); }
   const gone = await until(() => !creature(id), 3000);
   noHands(); await hold(300);
-  return { ok: gone && app().patches.size === patches0 - 1, gone, patchesBefore: patches0, patchesAfter: app().patches.size };
+  return { ok: gone && (app() as any).holes.size === patches0 - 1, gone, holesBefore: patches0, holesAfter: (app() as any).holes.size };
 }
 
 export async function poke(id: number) {
@@ -181,41 +181,111 @@ export async function bodyBridge() {
   return { ok: done && saved === 3 && lost === 0, saved, lost };
 }
 
-/** Fist → point ignites the blade below a target, then a fast sideways swipe through it. */
+/** Fist → point ignites the blade below a target, a beat to settle, then a fast sideways swipe through it. */
 async function swipeThrough(x: number, y: number) {
   const fx = x - 220, fy = y + 110;
   hand(0, fx, fy, 'fist'); await hold(400);
-  hand(0, fx, fy, 'point'); await hold(450);
+  hand(0, fx, fy, 'point'); await hold(700);
   const armed = app().blades.isArmed(0);
-  for (let i = 0; i <= 12; i++) { hand(0, fx + i * 37, fy, 'point'); app().advance(1 / 60); }
+  for (let i = 0; i <= 10; i++) { hand(0, fx + i * 50, fy, 'point'); app().advance(1 / 60); }
   return armed;
 }
 
-export async function bladeSlicesCreature(id: number) {
+/** A deliberate blade cut halves the creature: a panicking runner (legs) and a flopper (eyes). */
+export async function bladeHalvesCreature(id: number) {
   await until(() => creature(id).state === 'alive', 10000);
   const c = creature(id);
-  const pieces0 = app().shatter.pieces.length;
+  const n0 = S().creatures.length;
   const armed = await swipeThrough(c.screen.x, c.screen.y);
   const gone = !creature(id);
-  const pieces = app().shatter.pieces.length - pieces0;
+  const pieces = S().creatures.filter((x: any) => x.piece);
   await hold(150);
   const slow = app().timeScale;
   hand(0, 200, 600, 'open'); await hold(400); noHands();
-  await hold(3500);
-  return { ok: armed && gone && pieces >= 8 && slow < 0.4 && app().timeScale > 0.9, armed, gone, pieces, slowDuring: +slow.toFixed(2), after: +app().timeScale.toFixed(2) };
+  await hold(1500);
+  const roles = S().creatures.filter((x: any) => x.piece).map((x: any) => x.piece).sort();
+  await hold(8000); // pieces live a few seconds, then poof
+  const left = S().creatures.filter((x: any) => x.piece).length;
+  return { ok: armed && gone && pieces.length === 2 && S().creatures.length <= n0 + 1 && slow < 0.4 && left === 0, armed, gone, pieces: pieces.length, roles, slowDuring: +slow.toFixed(2), piecesAfter8s: left };
 }
 
-export async function bladeSlicesRealObject(kind: string) {
-  const toy = app().source.toys.find((t: any) => t.kind === kind);
-  const d = app().vp.toDisplay(toy.x / 1280, toy.y / 720);
-  const broken0 = (app() as any).brokenPatches.length, pieces0 = app().shatter.pieces.length;
-  await swipeThrough(d.x, d.y + 25);
-  // the cutout model runs asynchronously (hit-stop meanwhile)
-  for (let i = 0; i < 80 && (app() as any).brokenPatches.length === broken0; i++) { await sleep(100); app().advance(1 / 30); }
-  const broken = (app() as any).brokenPatches.length - broken0;
-  const pieces = app().shatter.pieces.length - pieces0;
-  hand(0, 200, 600, 'open'); await hold(400); noHands(); await hold(2500);
-  return { ok: broken === 1 && pieces >= 8, broken, pieces };
+/** Igniting the blade right on top of a creature must not cut it (only deliberate swings do). */
+export async function bladeNoAccidentalCut(id: number) {
+  await until(() => creature(id).state === 'alive', 10000);
+  const c = creature(id);
+  hand(0, c.screen.x, c.screen.y + 40, 'fist'); await hold(400);
+  hand(0, c.screen.x, c.screen.y + 40, 'point'); await hold(300);
+  // slow drag through it
+  for (let i = 0; i < 20; i++) { hand(0, c.screen.x + i * 4, c.screen.y + 40, 'point'); app().advance(1 / 60); }
+  const survived = !!creature(id);
+  hand(0, 200, 600, 'open'); await hold(400); noHands();
+  return { ok: survived, survived };
+}
+
+/** A hard punch with a fist smashes a creature into shards. */
+export async function punchSmashes(id: number) {
+  await until(() => creature(id).state === 'alive', 10000);
+  let c = creature(id);
+  const shards0 = app().shatter.pieces.length;
+  hand(0, c.screen.x - 320, c.screen.y, 'fist'); await hold(300);
+  c = creature(id); // it may have moved
+  for (let i = 0; i <= 8; i++) { hand(0, c.screen.x - 320 + i * 80, c.screen.y, 'fist'); app().advance(1 / 60); }
+  const shards = app().shatter.pieces.length - shards0;
+  noHands(); await hold(2500);
+  return { ok: !creature(id) && shards >= 8, shards };
+}
+/**
+ * Left alone, the creatures build: bricks appear, get carried and stacked (tower/wall).
+ * Uses a recording stand-in for Ollama so conversations can be checked too.
+ */
+export async function societyLeftAlone() {
+  const a = app();
+  const prompts: string[] = [];
+  const realLlm = { status: a.llm.status, model: a.llm.model, chat: a.llm.chat };
+  a.llm.status = 'ok'; a.llm.model = 'test';
+  a.llm.chat = async (msgs: { role: string; content: string }[]) => {
+    prompts.push(msgs[0].content + ' || ' + msgs[msgs.length - 1].content);
+    return 'Line ' + prompts.length;
+  };
+  try {
+    // a society needs at least two members
+    while (a.creatures.filter((x: any) => x.alive && x.rb && !x.piece).length < 2) {
+      const r = await objectToLife(a.creatures.length % 2 ? 'mug' : 'duck');
+      if (!r.ok) break;
+    }
+    noHands();
+    const t0 = a.time;
+    const thoughts = new Set<string>();
+    let maxH = 0, bubbles = 0;
+    for (let i = 0; i < 90; i++) {
+      await hold(500);
+      for (const c of a.creatures) { const th = a.society.thought(c); if (th) thoughts.add(th); }
+      maxH = Math.max(maxH, a.society.towerHeight());
+      bubbles = Math.max(bubbles, a.society.bubbles.length);
+    }
+    const placed = a.society.bricks.filter((b: any) => b.placed).length;
+    return {
+      ok: a.society.bricks.length > 0 && placed >= 2 && thoughts.size >= 3 && prompts.length > 0,
+      gameSeconds: Math.round(a.time - t0), bricks: a.society.bricks.length, placed, towerHeight: maxH, pattern: a.society.pattern,
+      thoughts: [...thoughts], llmCalls: prompts.length, maxBubbles: bubbles, samplePrompt: prompts[0]?.slice(0, 400),
+    };
+  } finally {
+    a.llm.status = realLlm.status; a.llm.model = realLlm.model; a.llm.chat = realLlm.chat;
+  }
+}
+
+/** Local speech-to-text: a recorded sentence goes through Whisper in the browser. */
+export async function speechToText() {
+  const a = app();
+  for (let i = 0; i < 200 && (a.listener.status === 'loading' || a.listener.status === 'off'); i++) await sleep(300);
+  if (a.listener.status !== 'ready') return { ok: false, status: a.listener.status, error: a.listener.error };
+  const buf = await (await fetch('/tests/fixtures/hello-mug.wav')).arrayBuffer();
+  const ctx = new OfflineAudioContext(1, 16000 * 5, 16000);
+  const audio = await ctx.decodeAudioData(buf);
+  const pcm = new Float32Array(audio.getChannelData(0));
+  const r = await a.listener.call({ type: 'transcribe', audio: pcm, language: 'english' }, [pcm.buffer]);
+  const text = String(r.text ?? '');
+  return { ok: /little mug/i.test(text) && /building/i.test(text), text };
 }
 
 export async function runAll() {
@@ -231,9 +301,17 @@ export async function runAll() {
     report.pop = await overStretchPops(mug.id!);
   }
   report.duckToLife = await objectToLife('duck');
-  if ((report.duckToLife as any).ok) report.bladeCreature = await bladeSlicesCreature((report.duckToLife as any).id);
-  report.bladeRealObject = await bladeSlicesRealObject('apple');
+  if ((report.duckToLife as any).ok) {
+    const id = (report.duckToLife as any).id;
+    report.bladeNoAccident = await bladeNoAccidentalCut(id);
+    report.bladeHalves = await bladeHalvesCreature(id);
+  }
+  const apple = await objectToLife('apple');
+  report.appleToLife = apple;
+  if ((apple as any).ok) report.punch = await punchSmashes((apple as any).id);
   report.draw = await drawToLife();
+  report.society = await societyLeftAlone();
+  report.speech = await speechToText();
   report.body = await bodyBridge();
   report.lastError = S().lastError;
   report.fps = S().fps;

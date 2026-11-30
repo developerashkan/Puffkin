@@ -124,6 +124,85 @@ export class Overlay {
     g.restore();
   }
 
+  /** Speech bubble above a creature (wraps, right-to-left for Persian). */
+  bubble(p: V2, text: string, alpha: number) {
+    const g = this.g;
+    const rtl = /[؀-ۿ]/.test(text);
+    g.save();
+    g.globalAlpha = alpha;
+    g.font = '600 15px Inter, "Segoe UI", Vazirmatn, Tahoma, system-ui, sans-serif';
+    g.direction = rtl ? 'rtl' : 'ltr';
+    const maxW = 240;
+    const words = text.split(/\s+/);
+    const lines: string[] = [];
+    let line = '';
+    for (const w of words) {
+      const test = line ? `${line} ${w}` : w;
+      if (g.measureText(test).width > maxW && line) { lines.push(line); line = w; } else line = test;
+    }
+    if (line) lines.push(line);
+    const lh = 20, pad = 12;
+    const w = Math.min(maxW, Math.max(...lines.map((l) => g.measureText(l).width))) + pad * 2;
+    const h = lines.length * lh + pad * 1.6;
+    const x = Math.max(8, Math.min(this.w - w - 8, p.x - w / 2)), y = Math.max(70, p.y - h - 18);
+    g.fillStyle = css('--canvas');
+    g.shadowColor = 'rgba(0,0,0,0.18)'; g.shadowBlur = 14; g.shadowOffsetY = 4;
+    g.beginPath(); g.roundRect(x, y, w, h, 16); g.fill();
+    g.shadowBlur = 0; g.shadowOffsetY = 0;
+    // tail
+    const tx = Math.max(x + 18, Math.min(x + w - 18, p.x));
+    g.beginPath(); g.moveTo(tx - 8, y + h - 1); g.lineTo(tx + 8, y + h - 1); g.lineTo(tx, y + h + 11); g.closePath(); g.fill();
+    g.fillStyle = css('--ink'); g.textBaseline = 'top';
+    g.textAlign = rtl ? 'right' : 'left';
+    lines.forEach((l, i) => g.fillText(l, rtl ? x + w - pad : x + pad, y + pad * 0.8 + i * lh));
+    g.restore();
+  }
+
+  /** Little thought icon: what a creature has decided to do on its own. */
+  thought(p: V2, act: string, t: number) {
+    const g = this.g;
+    const y = p.y + Math.sin(t * 3) * 3;
+    g.save();
+    g.fillStyle = css('--canvas');
+    g.beginPath(); g.arc(p.x, y, 14, 0, Math.PI * 2); g.fill();
+    g.beginPath(); g.arc(p.x - 11, y + 16, 4, 0, Math.PI * 2); g.fill();
+    g.translate(p.x, y);
+    switch (act) {
+      case 'fetch': case 'build':
+        g.fillStyle = '#e07a5f'; g.beginPath(); g.roundRect(-8, -4, 16, 8, 2); g.fill();
+        if (act === 'build') { g.fillStyle = '#f2cc8f'; g.beginPath(); g.roundRect(-5, -11, 10, 7, 2); g.fill(); }
+        break;
+      case 'chat':
+        g.fillStyle = css('--brand-lavender'); g.beginPath(); g.ellipse(0, -1, 8, 6, 0, 0, Math.PI * 2); g.fill();
+        g.beginPath(); g.moveTo(-3, 4); g.lineTo(-6, 9); g.lineTo(1, 5); g.fill();
+        break;
+      case 'rest': g.fillStyle = css('--ink'); g.font = '800 12px sans-serif'; g.textAlign = 'center'; g.fillText('z', 0, 5); break;
+      case 'dance': g.fillStyle = css('--brand-pink'); g.font = '800 14px sans-serif'; g.textAlign = 'center'; g.fillText('♪', 0, 5); break;
+      case 'mischief': g.fillStyle = css('--brand-ochre'); g.font = '800 14px sans-serif'; g.textAlign = 'center'; g.fillText('!', 0, 5); break;
+      default: g.fillStyle = css('--brand-mint'); g.beginPath(); g.arc(0, 0, 4, 0, Math.PI * 2); g.fill();
+    }
+    g.restore();
+  }
+
+  /** Floating "z Z z" above a sleeping creature. */
+  zzz(p: V2, t: number) {
+    const g = this.g;
+    g.save();
+    g.font = '800 22px Inter, "Segoe UI", system-ui, sans-serif';
+    g.textAlign = 'center';
+    for (let i = 0; i < 3; i++) {
+      const ph = (t * 0.6 + i / 3) % 1;
+      g.globalAlpha = Math.sin(ph * Math.PI) * 0.9;
+      g.fillStyle = css('--canvas'); g.strokeStyle = css('--ink'); g.lineWidth = 4;
+      const x = p.x + 14 + ph * 26 + Math.sin(ph * 6) * 4, y = p.y - ph * 50;
+      const s = 0.7 + ph * 0.6;
+      g.save(); g.translate(x, y); g.scale(s, s);
+      g.strokeText('z', 0, 0); g.fillText('z', 0, 0);
+      g.restore();
+    }
+    g.restore();
+  }
+
   flash(alpha: number) {
     if (alpha <= 0) return;
     this.g.fillStyle = `rgba(255,250,240,${alpha})`;

@@ -26,7 +26,7 @@ w.puffkin = {
     hands: app.hands.hands.map((h) => ({ slot: h.slot, pose: h.stablePose, pinching: h.pinching, x: Math.round(h.palm.x), y: Math.round(h.palm.y) })),
     holding: [...app.interaction.holding].map(([s, c]) => [s, c.id]),
     creatures: app.creatures.map((c) => ({
-      id: c.id, name: c.name, state: c.state, source: c.spec.source, inflate: +c.inflate.toFixed(2), scale: +c.userScale.toFixed(2),
+      id: c.id, name: c.name, state: c.state, source: c.spec.source, piece: c.piece, emote: c.emote.kind, inflate: +c.inflate.toFixed(2), scale: +c.userScale.toFixed(2),
       pos: c.root.position.toArray().map((v) => +v.toFixed(2)), screen: (() => { const s = c.screenCircle(app.stage); return { x: Math.round(s.x), y: Math.round(s.y), r: Math.round(s.r) }; })(),
       verts: c.shape.positions.length / 3, tris: c.shape.indices.length / 3,
     })),

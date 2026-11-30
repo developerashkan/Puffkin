@@ -20,7 +20,8 @@ export class Physics {
   static async create(): Promise<Physics> {
     await RAPIER.init();
     const p = new Physics();
-    p.world = new RAPIER.World({ x: 0, y: -18, z: 0 });
+    // heavier than before: objects drop and land with real weight instead of floating
+    p.world = new RAPIER.World({ x: 0, y: -32, z: 0 });
     p.world.timestep = p.dt;
     return p;
   }

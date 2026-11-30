@@ -4,6 +4,7 @@ import type { Sfx } from '../audio/sfx';
 import { t as tr } from '../ui/i18n';
 import { rand } from '../util/math';
 import { css } from '../ui/theme';
+import { MiniMe, type Look } from './miniMe';
 
 interface P2 { x: number; y: number; vx: number; vy: number; life: number; max: number; color: string; size: number }
 
@@ -29,6 +30,9 @@ export class BodyMode {
   /** Simulation override: display px → is body. */
   simBody: ((x: number, y: number) => boolean) | null = null;
   private sw = 1; private sh = 1;
+  readonly mini = new MiniMe();
+  /** Camera frame + face box for the mini-me critters (set by the app every frame). */
+  look: Look = { src: null, face: null, vw: 1280, vh: 720 };
 
   constructor(private sfx: Sfx) {}
 
@@ -63,6 +67,7 @@ export class BodyMode {
 
   update(dt: number, wind: number) {
     const w = this.world;
+    this.mini.update(this.look, dt);
     if (this.banner) {
       this.bannerT -= dt;
       if (this.bannerT <= 0) {
@@ -136,34 +141,13 @@ export class BodyMode {
       g.ellipse(ex, ey, (e.x1 - e.x0) * c * (0.45 - k * 0.1), (e.y1 - e.y0) * c * (0.5 - k * 0.1), 0, t * (2 + k), t * (2 + k) + Math.PI * 1.4);
       g.stroke();
     }
-    // critters
+    // critters: little versions of you (your live face, your shirt)
     for (const cr of w.critters) {
       if (cr.state === 'dead') continue;
       const alpha = cr.state === 'saved' ? Math.max(0, 1 - cr.t * 2) : 1;
       if (alpha <= 0) continue;
-      const skin = this.skins[cr.skin % this.skins.length];
-      const size = c * 4.4;
-      const bob = cr.state === 'walk' ? Math.abs(Math.sin(cr.stepPhase)) * c * 0.5 : 0;
-      const px = cr.x * c, py = cr.y * c - bob;
-      g.save();
-      g.globalAlpha = alpha;
-      g.translate(px, py - size * 0.5 - c * 0.9);
-      if (cr.state === 'saved') g.rotate(cr.t * 12);
-      g.scale(cr.dir, 1);
-      // legs
-      g.strokeStyle = css('--ink'); g.lineWidth = Math.max(2, c * 0.28); g.lineCap = 'round';
-      const sw = Math.sin(cr.stepPhase) * c * 0.6;
-      g.beginPath(); g.moveTo(-c * 0.6, size * 0.35); g.lineTo(-c * 0.6 + sw, size * 0.5 + c * 0.9);
-      g.moveTo(c * 0.6, size * 0.35); g.lineTo(c * 0.6 - sw, size * 0.5 + c * 0.9); g.stroke();
-      g.drawImage(skin, -size / 2, -size / 2, size, size);
-      // googly eyes looking where it walks
-      for (const ox of [-0.16, 0.16]) {
-        g.fillStyle = '#fff'; g.beginPath(); g.arc(ox * size + size * 0.06, -size * 0.12, size * 0.12, 0, Math.PI * 2); g.fill();
-        g.fillStyle = '#0a0a0a'; g.beginPath(); g.arc(ox * size + size * 0.1, -size * 0.1 + (cr.state === 'fall' ? -size * 0.04 : 0), size * 0.06, 0, Math.PI * 2); g.fill();
-      }
-      g.restore();
-    }
-    for (const p of this.parts) {
+      this.mini.draw(g, cr, cr.x * c, cr.y * c, c, alpha);
+    }    for (const p of this.parts) {
       g.globalAlpha = Math.max(0, p.life / p.max);
       g.fillStyle = p.color;
       g.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
@@ -173,7 +157,7 @@ export class BodyMode {
     const label = `${tr('round')} ${w.round}   ·   ${tr('saved')} ${w.saved}/${w.total}   ·   ${tr('lost')} ${w.lost}`;
     g.font = '600 15px Inter, "Segoe UI", Vazirmatn, Tahoma, system-ui, sans-serif';
     const tw = g.measureText(label).width + 36;
-    const hx = this.sw / 2 - tw / 2, hy = 76;
+    const hx = this.sw / 2 - tw / 2, hy = 80;
     g.fillStyle = css('--canvas'); g.beginPath(); g.roundRect(hx, hy, tw, 36, 18); g.fill();
     g.fillStyle = css('--ink'); g.textAlign = 'center'; g.textBaseline = 'middle';
     g.fillText(label, this.sw / 2, hy + 18);

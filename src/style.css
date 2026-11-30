@@ -87,6 +87,8 @@ kbd { font: 600 11px var(--font); opacity: .55; margin-inline-start: 6px; }
   padding: 12px 22px 12px 14px; background: var(--canvas); border-radius: var(--r-xl); box-shadow: var(--shadow);
   pointer-events: none;
 }
+/* body mode: the bottom of the screen is the level, so the hint moves up */
+#ui[data-mode="body"] .hint { top: 132px; bottom: auto; }
 .hint-dot { flex: none; width: 14px; height: 14px; border-radius: 50%; background: var(--brand-pink); animation: pulse 1.6s infinite; }
 .hint-dot[data-accent="mint"] { background: #4caf8f; }
 .hint-dot[data-accent="ochre"] { background: var(--brand-ochre); }
@@ -114,6 +116,15 @@ kbd { font: 600 11px var(--font); opacity: .55; margin-inline-start: 6px; }
 .primary-btn { background: var(--ink); color: var(--on-dark); border: 0; }
 .primary-btn:active { background: var(--ink-active); }
 .secondary-btn { background: var(--canvas); color: var(--ink); border: 1px solid var(--ink); }
+
+/* push-to-talk */
+.talk-btn {
+  position: absolute; inset-inline-start: var(--s-lg); bottom: 96px; height: 56px; padding: 0 20px 0 16px;
+  display: inline-flex; align-items: center; gap: 8px; border: 0; border-radius: var(--r-pill);
+  background: var(--canvas); color: var(--ink); font: 600 15px var(--font); box-shadow: var(--shadow);
+}
+.talk-btn.on { background: var(--brand-pink); color: #fff; box-shadow: 0 0 0 calc(4px + var(--level, 0) * 40px) rgba(255, 77, 139, .25), var(--shadow); }
+#ui[data-mode="body"] .talk-btn { display: none; }
 
 /* toast */
 .toast {

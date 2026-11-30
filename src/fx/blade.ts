@@ -14,6 +14,8 @@ export interface Swing {
   /** Unit direction of the tip's motion (screen). */
   motion: V2;
   color: string;
+  /** Seconds fully extended. */
+  armedFor: number;
 }
 
 interface SlotState { pose: string; fistT: number; fistEndedAt: number }
@@ -31,6 +33,8 @@ export class Blade {
   motion: V2 = { x: 0, y: 0 };
   trail: { base: V2; tip: V2; age: number }[] = [];
   lostT = 0;
+  /** Seconds the blade has been fully out (no cutting right at ignition). */
+  onT = 0;
   constructor(readonly slot: number, readonly color: string, readonly core: string) {}
 }
 
@@ -49,6 +53,8 @@ export class BladeSystem {
   isArmed(slot: number) { const b = this.blades.get(slot); return !!b && b.on; }
 
   update(hands: Hand[], dt: number, now: number, screenH: number) {
+    // a hand that left the view starts fresh (an old fist must not ignite on its next point)
+    for (const slot of [...this.st.keys()]) if (!hands.some((h) => h.slot === slot)) this.st.delete(slot);
     for (const h of hands) {
       if (h.slot > 1) continue;
       const s = this.st.get(h.slot) ?? { pose: 'none', fistT: 0, fistEndedAt: -9 };
@@ -76,6 +82,7 @@ export class BladeSystem {
       if (!h) { b.lostT += dt; if (b.lostT > 0.6 && b.on) { b.on = false; this.onRetract(b); } }
       else { b.lostT = 0; this.place(b, h, screenH, false); }
       b.ext = clamp(b.ext + (b.on ? dt / 0.16 : -dt / 0.22), 0, 1);
+      b.onT = b.on && b.ext >= 1 ? b.onT + dt : 0;
       b.trail.forEach((s) => (s.age += dt));
       b.trail = b.trail.filter((s) => s.age < 0.09);
       if (!b.on && b.ext <= 0) this.blades.delete(slot);
@@ -109,7 +116,7 @@ export class BladeSystem {
     const out: Swing[] = [];
     for (const b of this.blades.values()) {
       if (b.ext < 0.98) continue;
-      out.push({ slot: b.slot, base: b.base, tip: b.tip, prevBase: b.prevBase, prevTip: b.prevTip, speed: b.speed, motion: b.motion, color: b.color });
+      out.push({ slot: b.slot, base: b.base, tip: b.tip, prevBase: b.prevBase, prevTip: b.prevTip, speed: b.speed, motion: b.motion, color: b.color, armedFor: b.onT });
     }
     return out;
   }
