@@ -59,7 +59,8 @@ export class Listener {
       const speaking = this.level > Math.max(0.005, this.noise * 3);
       if (speaking) { this.spoke = true; this.silentT = 0; } else this.silentT += dt;
       const total = this.chunks.length * 4096 / this.rate;
-      if ((this.spoke && this.silentT > 1.1) || total > 9) this.onAutoStop();
+      // a short pause ends the turn, so the answer comes sooner
+      if ((this.spoke && this.silentT > 0.75) || total > 9) this.onAutoStop();
     };
     source.connect(node);
     node.connect(ctx.destination); // ScriptProcessor needs a sink; it outputs silence

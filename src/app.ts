@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { BlowMic } from './audio/mic';
 import { Sfx } from './audio/sfx';
 import { Creature, type CreatureHooks } from './creature/creature';
+import type { Hobby } from './creature/identity';
 import { specFromPayload, specFromStroke, type BuildResult } from './creature/factory';
 import type { HoleMap, RawToWorld } from './vision/buildCore';
 import { Recorder } from './fx/recorder';
@@ -160,6 +161,9 @@ export class App {
     this.society.onBabble = (c, s) => this.sfx.babble(c.bodySize, s);
     void this.llm.detect(new URLSearchParams(location.search).get('llm'));
     void this.listener.init().catch(() => {});
+    // the creatures' Persian voice (neural, on-device)
+    this.voices.ctx = this.sfx.ctx; this.voices.out = this.sfx.voiceOut;
+    void this.voices.initPiper().catch(() => {});
     this.listener.onAutoStop = () => void this.talk(false);
     // every model loads and warms up inside the vision worker: the page never freezes for it
     const cam = this.source.kind === 'camera';
@@ -336,7 +340,36 @@ export class App {
       if (kind === 'angry' && this.society && this.llm.available && Math.random() < 0.25) void this.society.react(c, 'hurt');
     },
     onStep: () => { if (this.stepSoundT <= 0) { this.sfx.step(); this.stepSoundT = 0.08; } },
+    onHobby: (c, h, beat) => this.hobbyFx(c, h, beat),
   };
+
+  /** Sounds and little effects for the creatures' pastimes. */
+  private hobbyFx(c: Creature, h: Hobby, beat: number) {
+    const top = c.root.position.clone(); top.y += c.bodySize * 0.55;
+    const s = c.bodySize;
+    switch (h) {
+      case 'sip':
+        if (beat === 1) this.sfx.slurp();
+        if (beat >= 1) this.particles.emit({ pos: top, count: 5, colors: ['#ffffff', '#f2efe8'], speed: [0.2, 0.5], up: 1.2, size: [0.08, 0.16], life: [1.0, 1.6], gravity: 0.8, drag: 2.5 });
+        break;
+      case 'tick': this.sfx.tick(beat % 2 === 0); break;
+      case 'selfie':
+        if (beat === 1) {
+          this.sfx.shutter();
+          const p = c.root.position.clone(); p.x += s * 0.45; p.y += s * 0.7; p.z += 0.3;
+          this.particles.emit({ pos: p, count: 14, colors: ['#ffffff', '#fffbe0'], speed: [0.6, 2], size: [0.04, 0.09], life: [0.15, 0.35], shape: 2, gravity: 0, drag: 4 });
+        }
+        break;
+      case 'buzz': this.sfx.buzz(); break;
+      case 'read': if (beat > 0) this.sfx.pageTurn(); break;
+      case 'type': this.sfx.keys(); break;
+      case 'quack': if (beat > 0) this.sfx.quack(1 / Math.sqrt(Math.max(0.5, s))); break;
+      case 'workout': if (beat > 0) this.sfx.hup(); break;
+      case 'roll': case 'spin': if (beat === 0) this.sfx.chirp(s, 'giggle'); break;
+      case 'sunbathe': if (beat === 0) this.particles.emit({ pos: top, count: 6, colors: ['#ffd27a', '#ffe9a8'], speed: [0.2, 0.6], up: 1, size: [0.05, 0.1], life: [0.8, 1.3], shape: 2, gravity: 0.5, drag: 2 }); break;
+      default: break;
+    }
+  }
 
   spawnSticker(r: BuildResult & { ok: true }): Creature {
     const c = new Creature(r.spec, this.hooks);
@@ -645,7 +678,14 @@ export class App {
       const top = b.c.root.position.clone(); top.y += b.c.bodySize * 0.6 + 0.15;
       o.bubble(this.stage.worldToScreen(top), b.text, Math.min(1, (b.dur - b.t) * 3, b.t * 6));
     }
+    for (const c of this.society.thinking) {
+      if (!c.alive || this.society.bubbles.some((b) => b.c === c)) continue;
+      const top = c.root.position.clone(); top.y += c.bodySize * 0.6 + 0.1;
+      const sp = this.stage.worldToScreen(top);
+      o.thought({ x: sp.x + 24, y: sp.y - 10 }, 'think', t);
+    }
     if (this.society.active) for (const c of this.creatures) {
+      if (this.society.thinking.has(c)) continue;
       const act = this.society.thought(c);
       if (!act || this.society.bubbles.some((b) => b.c === c)) continue;
       const top = c.root.position.clone(); top.y += c.bodySize * 0.6 + 0.1;
@@ -682,6 +722,8 @@ export class App {
 
   private talking = false;
   private voiceStatusT = 0;
+  /** Last speech-to-text time, ms (harness). */
+  lastSttMs = 0;
   /** Push-to-talk: record while held; on release transcribe locally and let the creature answer. */
   async talk(down: boolean) {
     if (down) {
@@ -702,14 +744,17 @@ export class App {
     if (!this.talking) return;
     this.talking = false;
     this.hud.setTalking(false);
-    this.hud.toast(tr('thinking'), 2);
+    this.hud.toast(tr('thinking'), 1.6);
+    const t0 = performance.now();
     const text = await this.listener.stop(getLang() === 'fa' ? 'persian' : 'english');
+    this.lastSttMs = performance.now() - t0;
     if (!text) {
       const e = this.listener.error;
       this.hud.toast(e === 'no sound from the microphone' ? tr('micSilent') : e === 'too short' ? tr('tooShort') : e ? `${tr('voiceError')}: ${e.slice(0, 70)}` : tr('heardNothing'), 3.5);
       return;
     }
-    this.hud.toast(`“${text}”`, 3);
+    // what you said is never written on screen: the creature just answers
+    this.hud.hideToast();
     // who are you talking to? the creature nearest your hand, else the one in the middle
     const alive = this.creatures.filter((c) => c.alive && c.rb && !c.piece);
     if (!alive.length) return;
@@ -720,9 +765,9 @@ export class App {
       return Math.hypot(sa.x - ref.x, sa.y - ref.y) <= Math.hypot(sb.x - ref.x, sb.y - ref.y) ? a : b;
     });
     target.sayHi();
-    const before = this.society.bubbles.length;
-    await this.society.userSaid(text, target, this.listener.lastLang);
-    if (this.society.bubbles.length === before && this.llm.lastError) this.hud.toast(`Ollama: ${this.llm.lastError}`, 4);
+    this.llm.lastError = '';
+    const answered = await this.society.userSaid(text, target, this.listener.lastLang);
+    if (!answered) this.hud.toast(`Ollama: ${this.llm.lastError || 'no answer'}`, 4);
   }
 
   // ---------------- light blade, shattering, bullet time ----------------

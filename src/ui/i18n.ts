@@ -49,7 +49,7 @@ const STR = {
   clear: { en: 'Clear all', fa: 'پاک کردن همه' },
   talk: { en: 'Talk', fa: 'حرف بزن' },
   listening: { en: 'Listening… speak to them', fa: 'دارم گوش می‌دهم… با آن‌ها حرف بزن' },
-  thinking: { en: 'They are thinking…', fa: 'دارند فکر می‌کنند…' },
+  thinking: { en: 'Thinking…', fa: 'Thinking…' },
   llmOffline: { en: 'Start Ollama to talk with them (ollama serve)', fa: 'برای حرف زدن، Ollama را اجرا کن (ollama serve)' },
   voiceMissing: { en: 'Voice model missing: run npm run fetch-voice', fa: 'مدل گفتار نصب نیست: npm run fetch-voice را اجرا کن' },
   micSilent: { en: 'No sound from the microphone. Check the mic permission / input device.', fa: 'از میکروفون صدایی نیامد. اجازه‌ی میکروفون یا ورودی صدا را چک کن.' },

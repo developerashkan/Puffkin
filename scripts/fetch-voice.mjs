@@ -27,3 +27,18 @@ for (const f of files) {
   console.log('got ', f);
 }
 console.log(`[puffkin] whisper-${size} ready in public/models`);
+
+// Persian neural voice (Piper, ~63 MB): the creatures answer in clear Persian
+const VOICE = 'fa_IR-gyro-medium';
+const [lang, rest] = VOICE.split('-');
+const vdir = `${lang.split('_')[0]}/${lang}/${rest}/${VOICE.split('-')[2]}`;
+for (const ext of ['.onnx.json', '.onnx']) {
+  const out = join(root, 'public', 'models', 'piper', VOICE + ext);
+  if (existsSync(out)) { console.log('have', VOICE + ext); continue; }
+  const res = await fetch(`https://huggingface.co/rhasspy/piper-voices/resolve/main/${vdir}/${VOICE}${ext}`);
+  if (!res.ok) { console.log('skip', VOICE + ext, res.status); continue; }
+  mkdirSync(dirname(out), { recursive: true });
+  await finished(Readable.fromWeb(res.body).pipe(createWriteStream(out)));
+  console.log('got ', VOICE + ext);
+}
+console.log('[puffkin] Persian voice ready in public/models/piper');

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 
 /**
  * A small photoreal desk scene rendered once with PBR materials and soft daylight, used as the
@@ -72,6 +73,33 @@ function artTexture(): THREE.Texture {
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
   return t;
+}
+
+/** Lock screen: wallpaper, clock, a few icons. */
+function phoneScreen(): THREE.Texture {
+  const c = document.createElement('canvas'); c.width = 256; c.height = 552;
+  const g = c.getContext('2d')!;
+  const gr = g.createLinearGradient(0, 0, 256, 552); gr.addColorStop(0, '#3a2f8f'); gr.addColorStop(0.55, '#c3407a'); gr.addColorStop(1, '#f39c52');
+  g.fillStyle = gr; g.fillRect(0, 0, 256, 552);
+  g.fillStyle = 'rgba(255,255,255,0.92)'; g.font = '300 72px system-ui, sans-serif'; g.textAlign = 'center'; g.fillText('9:41', 128, 150);
+  g.font = '500 18px system-ui, sans-serif'; g.fillText('Tuesday 1 December', 128, 92);
+  const icons = ['#34c759', '#0a84ff', '#ff9f0a', '#ff375f'];
+  icons.forEach((col, i) => { g.fillStyle = col; g.beginPath(); g.roundRect(26 + i * 56, 470, 44, 44, 11); g.fill(); });
+  g.fillStyle = 'rgba(255,255,255,0.6)'; g.beginPath(); g.roundRect(78, 532, 100, 6, 3); g.fill();
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+
+function watchFace(): THREE.Texture {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d')!;
+  g.fillStyle = '#f6f3ea'; g.fillRect(0, 0, 256, 256);
+  g.translate(128, 128); g.strokeStyle = '#222'; g.lineCap = 'round';
+  for (let i = 0; i < 12; i++) { g.save(); g.rotate((i / 12) * Math.PI * 2); g.lineWidth = i % 3 ? 4 : 8; g.beginPath(); g.moveTo(0, -112); g.lineTo(0, i % 3 ? -98 : -88); g.stroke(); g.restore(); }
+  g.lineWidth = 9; g.beginPath(); g.moveTo(0, 0); g.lineTo(52, -38); g.stroke();
+  g.lineWidth = 6; g.beginPath(); g.moveTo(0, 0); g.lineTo(-12, -92); g.stroke();
+  g.strokeStyle = '#d0302a'; g.lineWidth = 2.5; g.beginPath(); g.moveTo(0, 18); g.lineTo(40, -98); g.stroke();
+  g.fillStyle = '#222'; g.beginPath(); g.arc(0, 0, 8, 0, Math.PI * 2); g.fill();
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
 }
 
 function lathe(points: [number, number][], segs = 64) {
@@ -164,7 +192,7 @@ export function renderDemoRoom(width = 1280, height = 720): { canvas: HTMLCanvas
   appleMesh.position.y = 0.034; apple.add(appleMesh);
   const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.0018, 0.0025, 0.02), new THREE.MeshStandardMaterial({ color: 0x4a3020 }));
   stem.position.y = 0.072; stem.rotation.z = 0.25; apple.add(stem);
-  place('apple', apple, 0.2, 0.1, 0.035);
+  place('apple', apple, 0.12, 0.15, 0.035);
 
   // potted plant
   const plant = new THREE.Group();
@@ -187,6 +215,28 @@ export function renderDemoRoom(width = 1280, height = 720): { canvas: HTMLCanvas
     b.position.y = 0.0125 + i * 0.025; b.rotation.y = (i - 1) * 0.08; books.add(b);
   });
   place('books', books, -0.5, -0.25, 0.04);
+
+  // smartphone propped up, screen on
+  const phone = new THREE.Group();
+  const shell = new THREE.Mesh(new RoundedBoxGeometry(0.072, 0.148, 0.009, 4, 0.008), new THREE.MeshPhysicalMaterial({ color: 0x1c1d22, roughness: 0.25, metalness: 0.6, clearcoat: 1 }));
+  phone.add(shell);
+  const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.064, 0.138), new THREE.MeshPhysicalMaterial({ map: phoneScreen(), emissiveMap: phoneScreen(), emissive: new THREE.Color(0.55, 0.55, 0.55), roughness: 0.05, clearcoat: 1 }));
+  screen.position.z = 0.0047; phone.add(screen);
+  phone.position.y = 0.072; phone.rotation.x = -0.18;
+  const phoneHolder = new THREE.Group(); phoneHolder.add(phone); phoneHolder.rotation.y = 0.12;
+  place('phone', phoneHolder, -0.13, -0.32, 0.075);
+
+  // wristwatch on a little stand, face to the camera
+  const watch = new THREE.Group();
+  const steel = new THREE.MeshPhysicalMaterial({ color: 0xc9cdd2, roughness: 0.18, metalness: 1 });
+  const caseM = new THREE.Mesh(new THREE.CylinderGeometry(0.021, 0.021, 0.01, 64), steel); caseM.rotation.x = Math.PI / 2; caseM.position.y = 0.052; watch.add(caseM);
+  const face = new THREE.Mesh(new THREE.CircleGeometry(0.018, 64), new THREE.MeshPhysicalMaterial({ map: watchFace(), roughness: 0.1, clearcoat: 1 }));
+  face.position.set(0, 0.052, 0.0052); watch.add(face);
+  const strap = new THREE.Mesh(new THREE.TorusGeometry(0.03, 0.006, 16, 64), new THREE.MeshStandardMaterial({ color: 0x5a3a26, roughness: 0.6 }));
+  // the strap loops behind the case (as on a shop stand), so the dial faces the camera unblocked
+  strap.scale.set(1, 1.05, 0.62); strap.rotation.y = Math.PI / 2; strap.position.set(0, 0.04, -0.03); watch.add(strap);
+  watch.rotation.y = -0.2; watch.scale.setScalar(1.9);
+  place('watch', watch, 0.29, 0.17, 0.1);
 
   renderer.render(scene, camera);
 

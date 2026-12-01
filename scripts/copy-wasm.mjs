@@ -22,3 +22,11 @@ if (ort) {
   for (const f of readdirSync(ort)) if (/^ort-wasm-simd-threaded(\.[a-z]+)?\.(wasm|mjs)$/.test(f)) copyFileSync(join(ort, f), join(dst, f));
   console.log('[puffkin] ONNX Runtime wasm copied to public/ort');
 }
+// espeak-ng phonemizer for the Persian neural voice (Piper)
+const piper = join(root, 'node_modules', '@diffusionstudio', 'piper-wasm', 'build');
+if (existsSync(piper)) {
+  const dst = join(root, 'public', 'piper');
+  mkdirSync(dst, { recursive: true });
+  for (const f of ['piper_phonemize.js', 'piper_phonemize.wasm', 'piper_phonemize.data']) copyFileSync(join(piper, f), join(dst, f));
+  console.log('[puffkin] Piper phonemizer copied to public/piper');
+}

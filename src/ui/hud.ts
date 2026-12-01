@@ -175,6 +175,8 @@ export class Hud {
     this.toastT = seconds;
   }
 
+  hideToast() { this.toastT = 0; this.toastEl.classList.remove('show'); }
+
   update(dt: number) {
     if (this.toastT > 0) { this.toastT -= dt; if (this.toastT <= 0) this.toastEl.classList.remove('show'); }
   }

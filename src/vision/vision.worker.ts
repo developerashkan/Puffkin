@@ -3,6 +3,7 @@ import { FaceDetector, FilesetResolver, HandLandmarker, ImageClassifier, ImageSe
 import { buildFromCut, type BuildPayload } from './buildCore';
 import { bodyTransfer } from '../creature/body';
 import { Depth } from './depth';
+import { Clip } from './clip';
 
 /**
  * Every ML model runs here, off the main thread: hand landmarks, the object cutout, person
@@ -18,6 +19,7 @@ let person: ImageSegmenter | undefined;
 let face: FaceDetector | undefined;
 let classifier: ImageClassifier | undefined;
 const depth = new Depth();
+const clip = new Clip();
 const scratch = new OffscreenCanvas(4, 4);
 const sctx = scratch.getContext('2d', { willReadFrequently: true })!;
 const delegates: Record<string, string> = {};
@@ -65,10 +67,13 @@ async function init(want: { hands: boolean; person: boolean; face: boolean }) {
     }), 'CPU');
     cutter.segment(warm, { keypoint: { x: 0.5, y: 0.55 } }).close();
   }
-  if (!classifier) {
-    // what is the object? (a mug, a rubber duck…) — gives each creature its persona
+  // what is the object? (a mug, a watch, a phone…) — gives each creature its form and persona
+  await clip.load(base);
+  if (clip.status === 'ready') { const c = 32; await clip.classify({ w: c, h: c, data: new Uint8ClampedArray(c * c * 4).fill(200) }); delegates.clip = 'wasm'; }
+  else if (!classifier) {
+    delegates.clip = `missing: ${clip.error}`;
     classifier = await withDelegate('classifier', (delegate) => ImageClassifier.createFromOptions(fs, {
-      baseOptions: { modelAssetPath: `${base}models/efficientnet_lite0.tflite`, delegate }, maxResults: 3,
+      baseOptions: { modelAssetPath: `${base}models/efficientnet_lite0.tflite`, delegate }, maxResults: 5,
     }), 'CPU').catch((e) => { delegates.classifier = `failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`; return undefined; });
   }
   if (want.hands && !hands) {
@@ -171,22 +176,25 @@ self.onmessage = async (e: MessageEvent) => {
         let relief: ((nx: number, ny: number) => number) | undefined;
         if (m.useDepth) relief = (await depth.reliefAround(bm, conf, m.seed, base).catch((e) => { depth.error ||= String((e as Error)?.stack ?? e).slice(0, 800); return null; })) ?? undefined;
         bm.close();
-        const payload: BuildPayload = buildFromCut({
-          conf, frame: { w: frame.width, h: frame.height, data: frame.data }, seed: m.seed, hands: m.hands, map: m.map, holeScale: m.holeScale, relief,
-        });
-        const transfer: Transferable[] = [];
-        if (payload.ok && classifier) {
+        // what the object is: MobileCLIP zero-shot over desk objects; the ImageNet classifier if
+        // that model isn't there (top guesses; identity picks the best)
+        await clip.load(base);
+        const classify = clip.status === 'ready' ? (img: { w: number; h: number; data: Uint8ClampedArray }) => clip.classify(img).catch(() => [])
+          : classifier ? async (img: { w: number; h: number; data: Uint8ClampedArray }) => {
           try {
-            const oc = new OffscreenCanvas(payload.thumb.w, payload.thumb.h);
+            const oc = new OffscreenCanvas(img.w, img.h);
             const og = oc.getContext('2d')!;
             og.fillStyle = '#ffffff'; og.fillRect(0, 0, oc.width, oc.height);
-            const tc = new OffscreenCanvas(payload.thumb.w, payload.thumb.h);
-            tc.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(payload.thumb.data), payload.thumb.w, payload.thumb.h), 0, 0);
+            const tc = new OffscreenCanvas(img.w, img.h);
+            tc.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(img.data), img.w, img.h), 0, 0);
             og.drawImage(tc, 0, 0);
-            const cat = classifier.classify(oc).classifications[0]?.categories[0];
-            if (cat && cat.score > 0.08) payload.label = cat.categoryName.split(',')[0].trim();
-          } catch { /* label is optional */ }
-        }
+            return (classifier!.classify(oc).classifications[0]?.categories ?? []).map((c) => ({ name: c.categoryName.split(',')[0].trim(), score: c.score }));
+          } catch { return []; }
+        } : undefined;
+        const payload: BuildPayload = await buildFromCut({
+          conf, frame: { w: frame.width, h: frame.height, data: frame.data }, seed: m.seed, hands: m.hands, map: m.map, holeScale: m.holeScale, relief, classify,
+        });
+        const transfer: Transferable[] = [];
         if (payload.ok) {
           transfer.push(payload.tex.data.buffer, payload.thumb.data.buffer, ...bodyTransfer(payload.body));
           if (payload.hole) transfer.push(payload.hole.data.buffer);

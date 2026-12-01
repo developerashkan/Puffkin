@@ -176,6 +176,11 @@ export class Overlay {
         g.fillStyle = css('--brand-lavender'); g.beginPath(); g.ellipse(0, -1, 8, 6, 0, 0, Math.PI * 2); g.fill();
         g.beginPath(); g.moveTo(-3, 4); g.lineTo(-6, 9); g.lineTo(1, 5); g.fill();
         break;
+      case 'think':
+        // "…" while it comes up with an answer
+        for (let i = 0; i < 3; i++) { g.fillStyle = css('--ink'); g.globalAlpha = 0.35 + 0.65 * Math.max(0, Math.sin(t * 7 - i * 0.9)); g.beginPath(); g.arc((i - 1) * 6, 0, 2.4, 0, Math.PI * 2); g.fill(); }
+        g.globalAlpha = 1;
+        break;
       case 'rest': g.fillStyle = css('--ink'); g.font = '800 12px sans-serif'; g.textAlign = 'center'; g.fillText('z', 0, 5); break;
       case 'dance': g.fillStyle = css('--brand-pink'); g.font = '800 14px sans-serif'; g.textAlign = 'center'; g.fillText('♪', 0, 5); break;
       case 'mischief': g.fillStyle = css('--brand-ochre'); g.font = '800 14px sans-serif'; g.textAlign = 'center'; g.fillText('!', 0, 5); break;

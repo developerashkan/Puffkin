@@ -27,10 +27,12 @@ export interface BodyOptions {
   holes?: V2[][];
   /** 0..1 relief from a depth map at a contour-space point (1 = nearest to the camera). */
   relief?: (x: number, y: number) => number;
+  /** Cross-section that matches what the object is (see identity.ts). */
+  shape?: 'cylinder' | 'slab' | 'disc' | 'round' | 'blob';
 }
 
 export function buildBody(contour: V2[], uvOf: (x: number, y: number) => [number, number], opts: BodyOptions = {}): BodyData {
-  const shape = inflate(contour, { uvOf, roundness: 0.8, backScale: 0.85, profilePower: 2.6, holes: opts.holes, relief: opts.relief });
+  const shape = inflate(contour, { uvOf, roundness: 0.8, backScale: 0.85, profilePower: 2.6, holes: opts.holes, relief: opts.relief, shape: opts.shape });
   const anatomy = placeAnatomy(shape);
   const h = 0.02;
   const eyeGrads = anatomy.eyes.map((e) => ({

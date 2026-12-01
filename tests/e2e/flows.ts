@@ -10,7 +10,9 @@ type Pose = 'pinch' | 'point' | 'open' | 'fist' | 'none';
 const P = () => (window as any).puffkin;
 const app = () => P().app;
 const S = () => P().state();
-export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Yield to the event loop without timers: a hidden tab throttles chained timers to once a minute. */
+export const yieldNow = () => new Promise<void>((r) => { const ch = new MessageChannel(); ch.port1.onmessage = () => r(); ch.port2.postMessage(0); });
+export const sleep = (ms: number) => (ms <= 0 ? yieldNow() : new Promise((r) => setTimeout(r, ms)));
 
 /**
  * Advance the app in game time (deterministic, independent of tab throttling) until `fn` holds.

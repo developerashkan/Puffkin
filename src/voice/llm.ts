@@ -24,8 +24,11 @@ export class Ollama {
       const pick = (preferred ? chat.find((m) => m.name === preferred) : undefined)
         ?? chat.find((m) => /\b2b\b|[-_.:]2b/i.test(m.name) && /q4/i.test(m.name))
         ?? [...chat].sort((a, b) => a.size - b.size)[0];
+      const changed = this.model !== pick.name;
       this.model = pick.name;
       this.status = 'ok';
+      // load the model into memory now, so the first reply doesn't wait seconds for it
+      if (changed) void fetch(`${this.base}/api/generate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: this.model, prompt: '', keep_alive: '30m' }) }).catch(() => {});
       return true;
     } catch (e) {
       this.lastError = `can't reach Ollama at ${this.base} (${String((e as Error)?.message ?? e).slice(0, 60)})`;
@@ -38,7 +41,7 @@ export class Ollama {
   /** How many requests are in flight (the society throttles itself on this). */
   get inFlight() { return this.busy; }
 
-  async chat(messages: ChatMsg[], maxTokens = 70, temperature = 0.95): Promise<string | null> {
+  async chat(messages: ChatMsg[], maxTokens = 50, temperature = 0.9): Promise<string | null> {
     if (!this.available) return null;
     this.busy++;
     try {
@@ -47,7 +50,8 @@ export class Ollama {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           model: this.model, messages, stream: false, think: false, keep_alive: '30m',
-          options: { temperature, top_p: 0.92, num_predict: maxTokens, repeat_penalty: 1.15 },
+          // a small context window keeps prompt processing quick on a laptop
+          options: { temperature, top_p: 0.92, num_predict: maxTokens, repeat_penalty: 1.15, num_ctx: 2048 },
         }),
         signal: AbortSignal.timeout(25000),
       });

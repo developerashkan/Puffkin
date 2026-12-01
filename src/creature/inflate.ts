@@ -28,6 +28,12 @@ export interface InflateOptions {
    * recessed parts stay flatter, so the body follows the real object's 3D form.
    */
   relief?: (x: number, y: number) => number;
+  /**
+   * What kind of object this is, for a cross-section that matches it: a mug is a cylinder (round
+   * across, upright sides, rounded rim), a phone or book a thin slab with bevelled edges, a watch a
+   * low disc; 'blob' is the plump balloon default, 'round' a near-sphere.
+   */
+  shape?: 'cylinder' | 'slab' | 'disc' | 'round' | 'blob';
 }
 
 export interface InflateResult {
@@ -104,14 +110,60 @@ export function inflate(contourIn: readonly V2[], opts: InflateOptions): Inflate
   let maxDist = 1e-6;
   for (const d of dists) if (d > maxDist) maxDist = d;
   const R = maxDist;
-  const maxHeight = R * roundness;
+  const kind = opts.shape ?? 'blob';
   // Super-elliptic cross-section: steep sides and a fuller top read as a solid, plump object
   // rather than a flat pillow (p = 2 would be a circle).
-  const pw = opts.profilePower ?? 2.6;
+  const pw = kind === 'round' ? 2.0 : opts.profilePower ?? 2.6;
   const profile = (d: number) => {
     const t = Math.min(1, d / R);
     return Math.pow(Math.max(0, 1 - Math.pow(1 - t, pw)), 1 / pw);
   };
+  const circ = (t: number) => { const u = Math.min(1, Math.max(0, t)); return Math.sqrt(Math.max(0, 1 - (1 - u) * (1 - u))); };
+  const maxDim = Math.max(maxX - minX, maxY - minY);
+
+  // horizontal extent of the material around (x, y): the scanline run containing x
+  const edges: [V2, V2][] = [];
+  for (const l of loops) for (let i = 0; i < l.length; i++) edges.push([l[i], l[(i + 1) % l.length]]);
+  const rowRun = (x: number, y: number) => {
+    const xs: number[] = [];
+    for (const [a, b] of edges) {
+      if ((a.y > y) === (b.y > y)) continue;
+      xs.push(a.x + ((y - a.y) / (b.y - a.y)) * (b.x - a.x));
+    }
+    xs.sort((p, q) => p - q);
+    for (let i = 0; i + 1 < xs.length; i += 2) if (x >= xs[i] && x <= xs[i + 1]) return { a: xs[i], b: xs[i + 1] };
+    return null;
+  };
+  /** Absolute front height above z = 0 at (x, y), d = distance to the outline. */
+  const relW = (x: number, y: number) => (opts.relief ? 0.45 + 0.75 * Math.max(0, Math.min(1, opts.relief(x, y))) : 1);
+  const absHeight = (x: number, y: number, d: number): number => {
+    if (d <= 0) return 0;
+    switch (kind) {
+      case 'cylinder': {
+        // round across each row (a cylinder seen from the side); top and bottom rims rounded off
+        const run = rowRun(x, y);
+        if (!run) return profile(d) * R * roundness;
+        const r = (run.b - run.a) / 2, u = (x - (run.a + run.b) / 2) / Math.max(1e-6, r);
+        const across = r * Math.sqrt(Math.max(0, 1 - u * u));
+        return Math.min(across, r) * circ(d / Math.max(1e-6, Math.min(r * 0.45, R * 0.6)));
+      }
+      case 'slab': {
+        // flat faces, softly bevelled edges; thin like the real thing but still a body
+        const H = Math.min(R * 0.55, maxDim * 0.075 + R * 0.12);
+        return H * circ(d / (H * 1.25));
+      }
+      case 'disc': {
+        const H = Math.min(R * 0.5, R * 0.3 + maxDim * 0.02);
+        return H * (0.85 * circ(d / (H * 1.5)) + 0.15 * profile(d));
+      }
+      case 'round': return profile(d) * R * 1.0 * (opts.relief ? 0.8 + 0.25 * relW(x, y) / 1.2 : 1);
+      default: return profile(d) * R * roundness * relW(x, y);
+    }
+  };
+  const back = kind === 'blob' ? backScale : kind === 'round' ? 0.95 : 1;
+  let maxHeight = 1e-6;
+  const absH = dists.map((d, i) => (i < n ? 0 : absHeight(pts[i].x, pts[i].y, d)));
+  for (const h of absH) if (h > maxHeight) maxHeight = h;
 
   const coords = new Float64Array(pts.length * 2);
   pts.forEach((p, i) => { coords[2 * i] = p.x; coords[2 * i + 1] = p.y; });
@@ -148,10 +200,8 @@ export function inflate(contourIn: readonly V2[], opts: InflateOptions): Inflate
   const positions = new Float32Array(total * 3);
   const uvs = new Float32Array(total * 2);
   const heights = new Float32Array(total);
-  const relief = opts.relief;
   for (let i = 0; i < P; i++) {
-    let h = i < n ? 0 : profile(dists[i]);
-    if (relief && i >= n) h *= 0.45 + 0.75 * Math.max(0, Math.min(1, relief(pts[i].x, pts[i].y)));
+    const h = absH[i] / maxHeight;
     heights[i] = h;
     positions[3 * i] = pts[i].x; positions[3 * i + 1] = pts[i].y; positions[3 * i + 2] = h * maxHeight;
     const [u, v] = opts.uvOf(pts[i].x, pts[i].y);
@@ -159,7 +209,7 @@ export function inflate(contourIn: readonly V2[], opts: InflateOptions): Inflate
     if (i >= n) {
       const j = P + (i - n);
       heights[j] = -h;
-      positions[3 * j] = pts[i].x; positions[3 * j + 1] = pts[i].y; positions[3 * j + 2] = -h * maxHeight * backScale;
+      positions[3 * j] = pts[i].x; positions[3 * j + 1] = pts[i].y; positions[3 * j + 2] = -h * maxHeight * back;
       uvs[2 * j] = u; uvs[2 * j + 1] = v;
     }
   }
@@ -177,7 +227,7 @@ export function inflate(contourIn: readonly V2[], opts: InflateOptions): Inflate
     positions, uvs, indices, heights, rimCount: n, frontCount: P, maxDist, maxHeight,
     bounds: { minX, maxX, minY, maxY }, contour,
     distAt,
-    heightAt: (x, y) => profile(distAt(x, y)) * maxHeight * (relief ? 0.45 + 0.75 * Math.max(0, Math.min(1, relief(x, y))) : 1),
+    heightAt: (x, y) => absHeight(x, y, distAt(x, y)),
   };
 }
 

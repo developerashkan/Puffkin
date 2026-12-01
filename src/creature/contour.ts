@@ -322,7 +322,23 @@ export function carveHoles(m: BinMask, rgba: ArrayLike<number>, minFrac = 0.01):
         else if (cand[k] && !seen[k]) { seen[k] = 1; stack.push(k); }
       }
     }
-    if (!open && members.length >= area * minFrac && members.length <= area * 0.3) for (const j of members) out[j] = 0;
+    if (open || members.length < area * minFrac || members.length > area * 0.3) continue;
+    // A real opening shows something *different* from the object around it (the table through a
+    // mug handle). Shading on the object itself (the dark side of an apple, a reflection) has the
+    // same hue as its surroundings: never carve that — it leaves broken holes in the creature.
+    const blob = new Uint8Array(w * h);
+    for (const j of members) blob[j] = 1;
+    const around = dilate({ w, h, data: blob }, 3);
+    let br = 0, bgc = 0, bb = 0, rr = 0, rg = 0, rb = 0, rn = 0;
+    for (const j of members) { br += rgba[j * 4]; bgc += rgba[j * 4 + 1]; bb += rgba[j * 4 + 2]; }
+    for (let j = 0; j < w * h; j++) if (around.data[j] && !blob[j] && data[j]) { rr += rgba[j * 4]; rg += rgba[j * 4 + 1]; rb += rgba[j * 4 + 2]; rn++; }
+    if (!rn) continue;
+    const n = members.length;
+    const chroma = (r: number, g: number, b: number) => { const s = r + g + b + 1; return [r / s, g / s]; };
+    const [c1, c2] = [chroma(br / n, bgc / n, bb / n), chroma(rr / rn, rg / rn, rb / rn)];
+    const dChroma = Math.hypot(c1[0] - c2[0], c1[1] - c2[1]) * 100;
+    const dLuma = Math.abs((br + bgc + bb) / n - (rr + rg + rb) / rn) / 3;
+    if (dChroma > 12 || (dChroma > 6 && dLuma > 60)) for (const j of members) out[j] = 0;
   }
   return { w, h, data: out };
 }

@@ -21,6 +21,21 @@ async function load(base: string, name: string) {
     T.AutoTokenizer.from_pretrained(name),
     T.WhisperForConditionalGeneration.from_pretrained(name, { device: 'wasm', dtype: { encoder_model: 'q8', decoder_model_merged: 'q8' } } as Any),
   ]);
+  // The language check and the transcription both need the encoder over the same audio: remember
+  // its last result so the (expensive) encoder runs once per utterance, not twice.
+  const enc = model.sessions?.model;
+  if (enc?.run) {
+    const run0 = enc.run.bind(enc);
+    let cache: { key: unknown; out: unknown } | null = null;
+    enc.run = async (feeds: Any, ...rest: Any[]) => {
+      const f = feeds?.input_features;
+      const key = f?.cpuData ?? f?.data ?? f;
+      if (cache && key && cache.key === key) return cache.out;
+      const out = await run0(feeds, ...rest);
+      cache = { key, out };
+      return out;
+    };
+  }
   return { model, processor, tokenizer };
 }
 

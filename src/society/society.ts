@@ -5,7 +5,7 @@ import { RAPIER, type Physics } from '../world/physics';
 import type { Stage } from '../world/stage';
 import type { ChatMsg, Ollama } from '../voice/llm';
 import type { Voices, VoiceStyle } from '../voice/tts';
-import { rand } from '../util/math';
+import { clamp, rand } from '../util/math';
 
 /**
  * A tiny society. Left alone, the creatures decide for themselves what to do — fetch bricks,
@@ -63,9 +63,11 @@ export class Society {
     let m = this.minds.get(c);
     if (!m) {
       const t: Traits = { builder: rand(0, 1), social: rand(0, 1), lazy: rand(0, 1), chaos: rand(0, 0.8) };
+      const iv = c.identity.voice;
       m = {
-        name: c.name, label: c.spec.label ?? 'thing', traits: t,
-        voice: { pitch: Math.min(2, 1.05 + 0.9 / Math.max(0.6, c.bodySize)), rate: 1.05 + t.chaos * 0.2 - t.lazy * 0.1 },
+        name: c.name, label: c.identity.noun, traits: t,
+        // the kind's voice, a little higher for small creatures, quick and clear (never sing-song)
+        voice: { pitch: clamp(iv.pitch + 0.12 / Math.max(0.7, c.bodySize) + rand(-0.04, 0.04), 0.92, 1.32), rate: clamp(iv.rate + t.chaos * 0.06 - t.lazy * 0.05, 1.05, 1.38) },
         memory: [], q: new Map(), energy: rand(0.5, 1), task: null, carry: null, placed: 0,
       };
       this.minds.set(c, m);
@@ -86,43 +88,63 @@ export class Society {
   private system(c: Creature, langOverride?: 'en' | 'fa'): ChatMsg {
     const m = this.mind(c);
     const friends = [...this.minds.keys()].filter((x) => x !== c && x.alive && !x.piece).map((x) => `${x.name} (a ${this.mind(x).label})`).join(', ') || 'nobody yet';
-    const lang = (langOverride ?? this.lang) === 'fa' ? 'Persian (Farsi), casual and cute' : 'English, casual and cute';
+    const lang = (langOverride ?? this.lang) === 'fa' ? 'colloquial spoken Persian (Farsi, Tehrani style), simple everyday words' : 'casual spoken English, simple words';
     const mood = c.mood < -0.5 ? 'You are ANGRY at the human right now (they hit you and you crashed). Complain, grumble, be dramatic.'
       : c.mood < -0.2 ? 'You are upset and a bit sulky with the human.'
       : c.mood > 0.4 ? 'You are very happy and grateful toward the human.' : '';
     const h = this.towerHeight();
+    const id = c.identity;
+    const doing = c.hobby ? `You were just busy with your favourite pastime (${c.hobby}). ` : '';
+    // the stable part first: Ollama reuses its cache for a repeated prefix, so replies start sooner
     return {
       role: 'system',
-      content: `You are ${m.name}, a tiny living ${m.label} on a desk. A human breathed life into you not long ago. ` +
-        `Personality: ${this.describe(m.traits)}. ${mood} Friends here: ${friends}. ` +
+      content: `You are ${m.name}, a real ${id.noun} on a desk that a human just brought to life. You are ${id.persona} ` +
+        `Talk like a ${id.noun} would, about ${id.noun} things. Always answer in ${lang}. ` +
+        `Reply with ONE short sentence (at most 12 words), like a quick line in a conversation. No emojis, no stage directions, no quotation marks.\n` +
+        `Personality: ${this.describe(m.traits)}. ${mood} ${doing}${id.facts?.() ?? ''} Friends here: ${friends}. ` +
         (h > 0 ? `You and your friends are building a ${this.pattern} that is ${h} bricks tall. ` : '') +
-        (this.events.length ? `Recent events: ${this.events.join('; ')}. ` : '') +
-        `Always answer in ${lang}. Say ONE short spoken sentence (at most 14 words). No emojis, no stage directions, no quotation marks.`,
+        (this.events.length ? `Recent events: ${this.events.join('; ')}.` : ''),
     };
   }
 
   // ---------------- talking ----------------
 
   /** The human spoke to a creature. */
-  async userSaid(text: string, c: Creature, lang?: 'en' | 'fa') {
+  async userSaid(text: string, c: Creature, lang?: 'en' | 'fa'): Promise<boolean> {
     const m = this.mind(c);
     m.memory.push({ role: 'user', content: `The human says: ${text}` });
     // answer in the language the human just spoke
     const l = lang ?? (/[\u0600-\u06FF]/.test(text) ? 'fa' : 'en');
-    const reply = await this.llm.chat([this.system(c, l), ...m.memory.slice(-8)]);
-    if (!reply || !c.alive) return;
+    this.thinking.add(c);
+    const t0 = performance.now();
+    const reply = await this.llm.chat([this.system(c, l), ...m.memory.slice(-6)], l === 'fa' ? 60 : 40).finally(() => this.thinking.delete(c));
+    this.lastReplyMs = performance.now() - t0;
+    if (!reply || !c.alive) return !!reply;
     m.memory.push({ role: 'assistant', content: reply });
     await this.say(c, reply);
+    return true;
   }
 
+  /** Creatures working out what to say (a "\u2026" thought over them). */
+  thinking = new Set<Creature>();
+  /** Last LLM round-trip for a reply to the human, ms (harness). */
+  lastReplyMs = 0;
+  /** Spoken lines (harness): text, when the voice started, and whether a real voice spoke it. */
+  spoken: { text: string; voiced: boolean; startMs: number }[] = [];
+
   private async say(c: Creature, text: string) {
-    const dur = Math.max(1.6, text.length * 0.065);
+    let dur = Math.max(1.4, text.length * 0.055);
     this.bubbles = this.bubbles.filter((b) => b.c !== c);
-    this.bubbles.push({ c, text, t: 0, dur: dur + 0.8 });
-    c.talk(dur);
+    const bubble: Bubble = { c, text, t: 0, dur: dur + 0.8 };
+    this.bubbles.push(bubble);
     this.onSay(c, text);
-    if (this.voices.canSpeak(text)) await this.voices.speak(text, this.mind(c).voice, () => c.talk(0.3));
-    else { this.onBabble(c, dur); await new Promise((r) => setTimeout(r, dur * 1000)); }
+    const voiced = this.voices.canSpeak(text);
+    this.spoken.push({ text, voiced, startMs: performance.now() });
+    if (this.spoken.length > 20) this.spoken.shift();
+    if (voiced) {
+      // the mouth moves exactly as long as the voice speaks; the bubble stays a moment longer
+      await this.voices.speak(text, this.mind(c).voice, (s) => { dur = s; c.talk(s); bubble.t = 0; bubble.dur = s + 1.2; });
+    } else { c.talk(dur); this.onBabble(c, dur); await new Promise((r) => setTimeout(r, dur * 1000)); }
   }
 
   /** A spontaneous line when something happens to it (hit and crashed, or helped up). */

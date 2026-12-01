@@ -23,6 +23,33 @@ export class Sfx {
   }
 
   resume() { if (this.ctx.state !== 'running') void this.ctx.resume(); }
+  /** Where spoken lines go (same mix and mute as everything else). */
+  get voiceOut(): AudioNode { return this.master; }
+
+  // --- pastimes
+  tick(hi = false) { this.tone('square', hi ? 2600 : 2100, hi ? 2600 : 2100, 0.018, 0.05); this.noise(0.012, 5000, 3, 0.06, 'highpass'); }
+  shutter() { this.noise(0.03, 3000, 1, 0.25, 'highpass'); this.noise(0.05, 1800, 1.2, 0.18, 'bandpass', 0.06); }
+  buzz() {
+    if (this.muted) return;
+    const t = this.ctx.currentTime;
+    const o = this.ctx.createOscillator(); o.type = 'sawtooth'; o.frequency.value = 150;
+    const f = this.ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 400;
+    const g = this.ctx.createGain(); this.env(g, t, 0.01, 0.12, 0.42);
+    o.connect(f).connect(g).connect(this.master); o.start(t); o.stop(t + 0.5);
+  }
+  slurp() { this.noise(0.35, 900, 3, 0.12, 'bandpass'); this.tone('sine', 300, 520, 0.3, 0.05); }
+  keys() { for (let i = 0; i < 6; i++) this.noise(0.02, rand(2500, 4000), 4, 0.07, 'bandpass', i * rand(0.06, 0.1)); }
+  quack(pitch = 1) {
+    if (this.muted) return;
+    const t = this.ctx.currentTime;
+    const o = this.ctx.createOscillator(); o.type = 'sawtooth';
+    o.frequency.setValueAtTime(520 * pitch, t); o.frequency.exponentialRampToValueAtTime(380 * pitch, t + 0.16);
+    const f = this.ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 1300; f.Q.value = 3;
+    const g = this.ctx.createGain(); this.env(g, t, 0.01, 0.3, 0.17);
+    o.connect(f).connect(g).connect(this.master); o.start(t); o.stop(t + 0.2);
+  }
+  pageTurn() { this.noise(0.18, 2500, 0.6, 0.12, 'highpass'); }
+  hup() { this.tone('triangle', 420, 640, 0.09, 0.08); }
   get now() { return this.ctx.currentTime; }
   setMuted(m: boolean) { this.muted = m; this.master.gain.value = m ? 0 : 0.55; }
 

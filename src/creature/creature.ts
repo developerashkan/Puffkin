@@ -6,6 +6,15 @@ import type { Anatomy } from './inflate';
 import type { BodyData } from './body';
 import { Limb } from './limbs';
 import { makeName } from './names';
+import { identityOf, type Hobby, type Identity } from './identity';
+
+const usedNames = new Set<string>();
+function nameFor(id: Identity) {
+  const free = id.names.filter((n) => !usedNames.has(n));
+  const n = free.length ? free[Math.floor(Math.random() * free.length)] : makeName();
+  usedNames.add(n);
+  return n;
+}
 
 export type CreatureState = 'sticker' | 'standing' | 'alive' | 'grabbed' | 'flying' | 'dizzy' | 'recover' | 'dead';
 
@@ -34,6 +43,8 @@ export interface CreatureHooks {
   /** Mood moments for effects: steam when angry, hearts when happy. */
   onMood?(c: Creature, kind: 'angry' | 'happy'): void;
   onStep(c: Creature): void;
+  /** A pastime beat (sounds/particles): 0 at the start, then every beat. */
+  onHobby?(c: Creature, hobby: Hobby, beat: number): void;
 }
 
 // Real googly eyes: white plastic base, a loose black disc, a clear glossy dome on top.
@@ -77,7 +88,19 @@ const STAND_TIME = 0.75;
 
 export class Creature {
   readonly id = NEXT_ID++;
-  readonly name = makeName();
+  readonly name: string;
+  /** Who it is, from what the object is: shape, persona, voice and pastimes. */
+  readonly identity: Identity;
+  /** Current pastime (emote 'hobby'). */
+  hobby: Hobby | null = null;
+  private hobbyBeat = 0;
+  /** Seconds walking without getting closer (blocked): pick somewhere else. */
+  private stuckT = 0;
+  private lastDist = Infinity;
+  /** Metres walked (harness). */
+  walked = 0;
+  /** Seconds spent at the calling hand; after a greeting it goes back to its own business. */
+  private calledT = 0;
   readonly root = new THREE.Group();
   readonly visual = new THREE.Group();
   readonly body: THREE.Mesh;
@@ -128,7 +151,7 @@ export class Creature {
   /** Desired walking velocity (x, z) applied in preStep(). */
   desired = new THREE.Vector2();
   /** Current idle behaviour. */
-  emote: { kind: 'none' | 'look' | 'dance' | 'stretch' | 'sleep' | 'cower' | 'chat'; t: number } = { kind: 'none', t: 0 };
+  emote: { kind: 'none' | 'look' | 'dance' | 'stretch' | 'sleep' | 'cower' | 'chat' | 'hobby'; t: number } = { kind: 'none', t: 0 };
   private idleT = 0;
   private flinchCd = 0;
   private walkPhase = 0;
@@ -162,6 +185,8 @@ export class Creature {
   constructor(spec: CreatureSpec, hooks: CreatureHooks) {
     this.spec = spec;
     this.hooks = hooks;
+    this.identity = identityOf(spec.label);
+    this.name = nameFor(this.identity);
     this.color = spec.color.clone();
     this.shape = spec.body;
     this.anatomy = spec.body.anatomy;
@@ -642,8 +667,24 @@ export class Creature {
     const spd = Math.hypot(this.desired.x, this.desired.y);
     const bounce = this.state === 'alive' && this.grounded && spd > 0.1 ? Math.abs(Math.sin(this.walkPhase * Math.PI)) * size * 0.05 : 0;
     const dance = this.emote.kind === 'dance' ? Math.abs(Math.sin(t * 7)) * size * 0.06 : 0;
-    this.visual.position.set(J.p.x, J.p.y + bounce + dance, J.p.z);
-    this.visual.rotation.set(J.p.z * 1.4 + (spd > 0.1 ? 0.08 : 0), 0, -J.p.x * 1.6 - this.desired.x * 0.04);
+    // pastimes move the whole body
+    let hx = 0, hy = 0, hrx = 0, hrz = 0, hsq = 0;
+    const ht = this.hobbyT, in01 = Math.min(1, ht / 0.4) * Math.min(1, Math.max(0, this.emote.t) / 0.4);
+    switch (this.emote.kind === 'hobby' ? this.hobby : null) {
+      case 'sip': hrx = -0.24 * in01; break;
+      case 'tick': hy = Math.abs(Math.sin(ht * Math.PI * 2)) * size * 0.045; hrz = Math.sin(ht * Math.PI * 2) * 0.06; break;
+      case 'buzz': hx = Math.sin(t * 95) * size * 0.014 * (Math.sin(ht * 7.8) > 0 ? 1 : 0.15); break;
+      case 'roll': hrz = -(ht / 1.0) * Math.PI * 2; break;
+      case 'workout': hsq = Math.max(0, Math.sin(ht * Math.PI * 2 / 0.6)) * 0.12; break;
+      case 'sunbathe': hrx = -0.16 * in01; break;
+      case 'peek': hrz = Math.sin(ht * 2.4) * 0.2 * in01; break;
+      case 'read': hrx = 0.1 * in01 + Math.sin(ht * 3) * 0.02; break;
+      case 'selfie': hrz = 0.12 * in01; break;
+      case 'type': hy = Math.abs(Math.sin(t * 18)) * size * 0.008; break;
+    }
+    this.visual.position.set(J.p.x + hx, J.p.y + bounce + dance + hy, J.p.z);
+    this.visual.rotation.set(J.p.z * 1.4 + (spd > 0.1 ? 0.08 : 0) + hrx, 0, -J.p.x * 1.6 - this.desired.x * 0.04 + hrz);
+    if (hsq) { this.visual.scale.y *= 1 - hsq; this.visual.scale.x *= 1 + hsq * 0.5; }
 
     if (this.stars.visible) {
       const top = this.shape.bounds.maxY * s + 0.18;
@@ -726,38 +767,56 @@ export class Creature {
     }
     this.brainT -= dt;
     this.idleT += dt;
+    if (!this.callTarget) this.calledT = 0;
+    { const lv = this.rb.linvel(); if (this.grounded) this.walked += Math.hypot(lv.x, lv.z) * dt; }
     if (this.emote.t > 0) { this.emote.t -= dt; if (this.emote.t <= 0) this.emote = { kind: 'none', t: 0 }; }
-    const busy = this.emote.kind === 'dance' || this.emote.kind === 'stretch' || this.emote.kind === 'cower' || this.emote.kind === 'sleep';
+    if (this.emote.kind !== 'hobby') this.hobby = null;
+    else this.hobbyTick(dt);
+    const busy = this.emote.kind === 'dance' || this.emote.kind === 'stretch' || this.emote.kind === 'cower' || this.emote.kind === 'sleep' || this.emote.kind === 'hobby';
     const upset = this.mood < -0.35;
     if (upset && this.awayFrom !== null && Math.abs(this.awayFrom - p.x) < 3) {
       // upset: keep away from the human's hand
       this.walkTarget.set(clamp(p.x - Math.sign(this.awayFrom - p.x || 1) * 2.5, -stage.halfW + 0.8, stage.halfW - 0.8), 0, clamp(p.z - 0.4, -1.6, 1.6));
       this.walking = true;
-    } else if (this.callTarget && !upset) {
+    } else if (this.callTarget && !upset && this.calledT < 2.5) {
+      // "come here": run over and say hi — then get on with life (a resting open hand is not a leash)
       this.walkTarget.set(clamp(this.callTarget.x, -stage.halfW + 0.8, stage.halfW - 0.8), 0, clamp(this.callTarget.z, -1.5, 1.5));
       this.walking = Math.abs(this.walkTarget.x - p.x) > 0.5;
+      if (!this.walking) this.calledT += dt;
       if (this.emote.kind === 'sleep') this.emote = { kind: 'none', t: 0 };
     } else if (this.goal) {
       this.walkTarget.set(clamp(this.goal.x, -stage.halfW + 0.6, stage.halfW - 0.6), 0, clamp(this.goal.z, -1.8, 1.8));
       this.walking = true;
     } else if (this.brainT <= 0 && !busy && !this.chatWith) {
-      // idle life: wander, look around, dance a little, stretch, nap when nobody plays
-      this.brainT = rand(1.8, 4.8);
+      // idle life: a creature with a life of its own — it roams around, does what its kind
+      // enjoys (a mug sips, a watch ticks, a phone takes selfies), looks around, dances, naps rarely
+      this.brainT = rand(1.0, 2.8);
       const r = Math.random();
-      if (this.idleT > 25 && r < 0.5) { this.emote = { kind: 'sleep', t: rand(6, 12) }; this.walking = false; }
-      else if (r < 0.5) {
-        this.walking = true;
-        this.walkTarget.set(rand(-stage.halfW + 1, stage.halfW - 1), 0, rand(-1.4, 1.6));
-      } else if (r < 0.65) { this.walking = false; this.emote = { kind: 'look', t: rand(1.5, 3) }; }
-      else if (r < 0.77) { this.walking = false; this.emote = { kind: 'dance', t: rand(2, 3.5) }; this.hooks.onChirp(this, 'happy'); }
-      else if (r < 0.85) { this.walking = false; this.emote = { kind: 'stretch', t: 1.3 }; }
+      if (this.idleT > 45 && r < 0.2) { this.emote = { kind: 'sleep', t: rand(4, 7) }; this.walking = false; }
+      else if (r < 0.5 || !this.walking && r < 0.55) {
+        // somewhere new, never just a step away; stroll or trot
+        let x = 0, z = 0;
+        for (let k = 0; k < 6; k++) {
+          x = rand(-stage.halfW + 1, stage.halfW - 1); z = rand(-1.4, 1.6);
+          if (Math.hypot(x - p.x, z - p.z) > 1.3) break;
+        }
+        this.walking = true; this.walkTarget.set(x, 0, z);
+        this.pace = rand(0.85, 1.35); this.lastDist = Infinity; this.stuckT = 0;
+      } else if (r < 0.78) this.startHobby();
+      else if (r < 0.86) { this.walking = false; this.emote = { kind: 'look', t: rand(1.2, 2.4) }; }
+      else if (r < 0.92) { this.walking = false; this.emote = { kind: 'dance', t: rand(2, 3.2) }; this.hooks.onChirp(this, 'happy'); }
+      else if (r < 0.96) { this.walking = false; this.emote = { kind: 'stretch', t: 1.3 }; }
       else if (this.grounded) { this.rb.applyImpulse({ x: 0, y: rand(5, 7) * this.mass(), z: 0 }, true); this.hooks.onChirp(this, 'happy'); }
     }
     let vx = 0, vz = 0;
     if (this.walking && !busy) {
       const dx = this.walkTarget.x - p.x, dz = this.walkTarget.z - p.z;
       const d = Math.hypot(dx, dz);
-      if (d < 0.25) { this.walking = false; if (this.goal) this.goal = null; }
+      // blocked (a friend, a brick, the edge)? give up and pick something else
+      if (d > this.lastDist - 0.003) this.stuckT += dt; else this.stuckT = 0;
+      this.lastDist = d;
+      if (this.stuckT > 1.4 && !this.goal && !this.callTarget) { this.walking = false; this.stuckT = 0; this.brainT = 0; }
+      if (d < 0.25) { this.walking = false; if (this.goal) this.goal = null; this.pace = 1; }
       else {
         const sp = (1.5 / Math.pow(this.userScale, 0.25)) * (this.callTarget ? 1.5 : 1) * this.pace;
         // ease in/out of the target instead of stopping dead
@@ -776,9 +835,14 @@ export class Creature {
     // stride-synced gait phase (drives the bounce, legs and arm swing)
     this.walkPhase += (speed * dt) / Math.max(0.15, this.anatomy.legLen * this.userScale * 0.9);
     let yawTarget = clamp(vx * 0.28, -0.55, 0.55);
-    if (this.emote.kind === 'look') yawTarget = Math.sin(t * 1.3 + this.id) * 0.6;
+    if (this.emote.kind === 'look' || this.hobby === 'peek') yawTarget = Math.sin(t * 1.3 + this.id) * 0.6;
     if (this.emote.kind === 'dance') yawTarget = Math.sin(t * 7) * 0.35;
-    if (!this.chatWith) this.yaw += (yawTarget - this.yaw) * damp(5, dt);
+    if (this.hobby === 'spin') { this.yaw = this.hobbyT * Math.PI * 2 / 1.1; }
+    else if (!this.chatWith) {
+      // after a twirl, come back to the short way round
+      if (Math.abs(this.yaw) > Math.PI) this.yaw = Math.atan2(Math.sin(this.yaw), Math.cos(this.yaw));
+      this.yaw += (yawTarget - this.yaw) * damp(5, dt);
+    }
     const waddle = speed > 0.1 && this.grounded ? Math.sin(this.walkPhase * Math.PI) * 0.07 : this.emote.kind === 'dance' ? Math.sin(t * 7) * 0.12 : 0;
     this.rb.setRotation(this.tmpQ.setFromEuler(new THREE.Euler(0, this.yaw, waddle)), true);
   }
@@ -787,7 +851,7 @@ export class Creature {
     this.blinkT -= dt;
     if (this.blinkT <= 0) { this.blink = 0.12; this.blinkT = rand(2.5, 6); }
     this.blink = Math.max(0, this.blink - dt);
-    const lid = this.emote.kind === 'sleep' ? 0.1 : this.blink > 0 ? 0.15 : 1;
+    const lid = this.emote.kind === 'sleep' || this.hobby === 'sunbathe' ? 0.1 : this.blink > 0 ? 0.15 : 1;
     const dizzy = this.state === 'dizzy';
     const R = this.anatomy.eyeR;
     const localLook = this.visual.worldToLocal(this.look.clone());
@@ -911,6 +975,8 @@ export class Creature {
         hand = new THREE.Vector3(sh.x + sh.side * L * 0.3, sh.y + L * 0.95, 0.05);
       } else if (this.emote.kind === 'sleep') {
         hand = new THREE.Vector3(sh.x + sh.side * L * 0.2, sh.y - L * 0.85, 0.2);
+      } else if (this.emote.kind === 'hobby' && this.hobby) {
+        hand = this.hobbyHand(this.hobby, sh, L, t, a);
       } else if (this.chatWith) {
         // talking with the hands
         const g = Math.sin(t * 5 + i * 2) * 0.25;
@@ -929,6 +995,59 @@ export class Creature {
   }
 
   sayHi() { this.wave = 1.6; this.hooks.onChirp(this, 'hello'); }
+
+  /** Where a hand goes during a pastime (visual-local coordinates). */
+  private hobbyHand(h: Hobby, sh: { x: number; y: number; side: -1 | 1 }, L: number, t: number, a: Anatomy): THREE.Vector3 {
+    const s = sh.side, ht = this.hobbyT;
+    const front = (a.mouth.z || 0.2) + 0.18;
+    switch (h) {
+      case 'sip': return s === 1 ? new THREE.Vector3(a.mouth.x + L * 0.15, a.mouth.y, front) : new THREE.Vector3(sh.x - L * 0.35, sh.y - L * 0.5, 0.1);
+      case 'tick': { const ang = ht * Math.PI * 2 * (s === 1 ? 1 : 1 / 12) + (s === 1 ? 0 : 1.2); return new THREE.Vector3(sh.x + s * L * 0.25 + Math.sin(ang) * L * 0.6, sh.y + Math.cos(ang) * L * 0.6, 0.2); }
+      case 'selfie': return s === 1 ? new THREE.Vector3(sh.x + L * 0.35, sh.y + L * 0.75, front + 0.2) : new THREE.Vector3(sh.x - L * 0.25, sh.y + L * 0.55 + Math.sin(t * 6) * 0.03, 0.25);
+      case 'buzz': return new THREE.Vector3(sh.x + s * L * 0.55 + Math.sin(t * 60 + s) * 0.02, sh.y - L * 0.3, 0.15);
+      case 'read': case 'type': {
+        const tap = h === 'type' ? Math.max(0, Math.sin(t * 22 + s * 1.6)) * L * 0.12 : 0;
+        return new THREE.Vector3(sh.x * 0.35 + s * L * 0.12, sh.y - L * 0.35 + tap, front + 0.1);
+      }
+      case 'sunbathe': return new THREE.Vector3(sh.x + s * L * 0.7, sh.y + L * 0.65, 0);
+      case 'workout': { const up = Math.max(0, Math.sin(ht * Math.PI * 2 / 0.6)); return new THREE.Vector3(sh.x + s * L * (0.75 - up * 0.45), sh.y + L * (-0.2 + up * 0.95), 0.1); }
+      case 'quack': return new THREE.Vector3(sh.x + s * L * 0.65, sh.y + Math.sin(t * 22) * L * 0.3, 0.05);
+      case 'spin': case 'roll': return new THREE.Vector3(sh.x + s * L * 0.9, sh.y + L * 0.25, 0.05);
+      default: return new THREE.Vector3(sh.x + s * L * 0.45, sh.y - L * 0.6, 0.15);
+    }
+  }
+
+  /** Seconds into the current pastime. */
+  hobbyT = 0;
+  private static HOBBY: Record<Hobby, { dur: number; beat: number }> = {
+    sip: { dur: 2.6, beat: 1.0 }, tick: { dur: 3.0, beat: 0.5 }, selfie: { dur: 2.4, beat: 1.4 }, buzz: { dur: 2.2, beat: 0.8 },
+    read: { dur: 3.4, beat: 1.4 }, sunbathe: { dur: 3.2, beat: 9 }, roll: { dur: 2.0, beat: 1.0 }, workout: { dur: 3.0, beat: 0.6 },
+    type: { dur: 2.8, beat: 0.7 }, quack: { dur: 2.4, beat: 0.8 }, spin: { dur: 1.1, beat: 9 }, peek: { dur: 2.6, beat: 9 },
+  };
+
+  /** Do something this kind of object enjoys. */
+  startHobby(h?: Hobby) {
+    const list = this.identity.hobbies;
+    this.hobby = h ?? list[Math.floor(Math.random() * list.length)];
+    this.hobbyT = 0; this.hobbyBeat = 0;
+    this.walking = false;
+    this.emote = { kind: 'hobby', t: Creature.HOBBY[this.hobby].dur };
+    this.hooks.onHobby?.(this, this.hobby, 0);
+  }
+
+  private hobbyTick(dt: number) {
+    if (!this.hobby) return;
+    this.hobbyT += dt;
+    const { beat } = Creature.HOBBY[this.hobby];
+    const n = Math.floor(this.hobbyT / beat);
+    if (n > this.hobbyBeat) {
+      this.hobbyBeat = n;
+      this.hooks.onHobby?.(this, this.hobby, n);
+      // the bouncy ones hop on the beat
+      if ((this.hobby === 'quack' || this.hobby === 'roll' || this.hobby === 'workout') && this.grounded && this.rb)
+        this.rb.applyImpulse({ x: 0, y: (this.hobby === 'workout' ? 3.2 : 4.4) * this.mass(), z: 0 }, true);
+    }
+  }
 
   private talkT = 0;
   /** Animate the mouth as if speaking for a while. */
