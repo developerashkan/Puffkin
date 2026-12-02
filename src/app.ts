@@ -19,6 +19,7 @@ import { SimHands } from './input/sim';
 import { CameraSource, SimSource, type FrameSource } from './input/source';
 import { makeHand } from './input/virtualHand';
 import { BodyMode } from './modes/body';
+import { Crowd } from './mini/crowd';
 import { PuffMode } from './modes/puff';
 import { Hud, type Mode } from './ui/hud';
 import { getLang, setLang, t as tr } from './ui/i18n';
@@ -159,6 +160,7 @@ export class App {
     this.society = new Society(this.stage, this.physics, this.llm, this.voices);
     this.society.onSay = (c) => this.sfx.chirp(c.bodySize, 'hello');
     this.society.onBabble = (c, s) => this.sfx.babble(c.bodySize, s);
+    this.society.lang = this.llm.lang = getLang();
     void this.llm.detect(new URLSearchParams(location.search).get('llm'));
     void this.listener.init().catch(() => {});
     // the creatures' Persian voice (neural, on-device)
@@ -205,7 +207,8 @@ export class App {
     if (m === 'body') {
       this.interaction.enabled = false;
       this.body.enter(this.stage.width, this.stage.height, this.creatures.filter((c) => c.alive).map((c) => c.spec.thumb));
-      if (this.source?.kind === 'camera') void this.vision.want({ hands: true, person: true, face: true });
+      if (this.source?.kind === 'camera') void this.vision.want({ hands: true, person: true, face: false, mesh: true });
+      else { void this.vision.want({ hands: false, person: false, face: false, mesh: true }); this.crowd.enterDemo(); }
     } else {
       this.interaction.enabled = true;
       this.puff.setSub(m);
@@ -336,8 +339,8 @@ export class App {
       const top = c.root.position.clone(); top.y += c.bodySize * 0.6;
       if (kind === 'angry') this.particles.emit({ pos: top, count: 7, colors: ['#ffffff', '#eeeeee'], speed: [0.4, 1.2], up: 1.6, size: [0.1, 0.18], life: [0.6, 1.1], gravity: 1.2, drag: 2.5 });
       else this.particles.emit({ pos: top, count: 7, colors: ['#ff4d8b', '#ff6b5a'], speed: [0.5, 1.5], up: 1.5, size: [0.12, 0.2], life: [0.9, 1.4], shape: 3, gravity: 1.5, drag: 2 });
-      if (kind === 'happy' && this.society && this.llm.available && Math.random() < 0.5) void this.society.react(c, 'helped');
-      if (kind === 'angry' && this.society && this.llm.available && Math.random() < 0.25) void this.society.react(c, 'hurt');
+      if (kind === 'happy' && this.society) this.society.event('the human gently helped you up', 'آدم با مهربانی بلندت کرد', c);
+      if (kind === 'angry' && this.society) this.society.event('the human hit you and you crashed into something', 'آدم زدت و محکم به چیزی خوردی', c);
     },
     onStep: () => { if (this.stepSoundT <= 0) { this.sfx.step(); this.stepSoundT = 0.08; } },
     onHobby: (c, h, beat) => this.hobbyFx(c, h, beat),
@@ -399,7 +402,7 @@ export class App {
     this.sfx.pop(); this.sfx.wake();
     this.particles.emit({ pos: c.root.position.clone(), count: 120, colors: CONFETTI, speed: [2, 7], up: 2, size: [0.05, 0.11], life: [1.2, 2.2], shape: 1, gravity: -6, drag: 1.5 });
     this.tags.set(c, 3.5);
-    this.society?.event(`${c.name} came to life`);
+    this.society?.event(`${c.name} came to life`, `${c.identity.nounFa} زنده شد`);
   }
 
   pop(c: Creature) {
@@ -657,7 +660,7 @@ export class App {
     this.gameTime += dt;
     for (const c of this.creatures) c.update(dt, this.gameTime, this.physics, this.stage);
     for (const c of [...this.creatures]) if (c.life <= 0) this.pop(c);
-    this.society.lang = getLang();
+    if (this.society.lang !== getLang()) { this.society.lang = this.llm.lang = getLang(); void this.llm.detect(new URLSearchParams(location.search).get('llm')); }
     this.society.update(dt, this.creatures, this.hands.hands.length > 0 || this.pointer.down || this.listener.recording);
     this.shatter.update(dt);
     this.particles.update(dt);
@@ -736,6 +739,7 @@ export class App {
       if (!this.mic.source) return;
       this.sfx.resume();
       this.talking = true;
+      this.society.listen();
       this.listener.start(this.sfx.ctx, this.mic.source);
       this.hud.setTalking(true);
       this.hud.toast(tr('listening'), 9);
@@ -766,7 +770,7 @@ export class App {
     });
     target.sayHi();
     this.llm.lastError = '';
-    const answered = await this.society.userSaid(text, target, this.listener.lastLang);
+    const answered = await this.society.userSaid(text, target, getLang());
     if (!answered) this.hud.toast(`Ollama: ${this.llm.lastError || 'no answer'}`, 4);
   }
 
@@ -883,7 +887,7 @@ export class App {
         this.particles.emit({ pos: at, count: 18, colors: ['#ffffff', '#ffd27a'], speed: [2, 6], size: [0.03, 0.07], life: [0.3, 0.6], shape: 2, gravity: -4 });
         this.sfx.thud(v.length()); this.sfx.whoosh(v.length());
         if (v.length() > 14) this.comics.push({ p: { x: sc.x, y: sc.y }, text: pick(['BONK!', 'WHAM!', 'BOP!']), age: 0, rot: rand(-0.3, 0.3), color: pick(['#ff6b5a', '#e8b94a', '#38c8ff']) });
-        this.society?.event(`the human hit ${c.name} and sent it flying`);
+        this.society?.event(`the human hit ${c.name} and sent it flying`, `آدم زد و ${c.name} را پرت کرد`);
       }
     }
   }
@@ -947,7 +951,7 @@ export class App {
     this.particles.emit({ pos: hit, count: 50, colors: [s.color, '#ffffff', '#ffd27a'], dir: swing, spread: 0.7, speed: [3, 10], size: [0.02, 0.05], life: [0.3, 0.8], gravity: -6, drag: 1.5 });
     this.particles.emit({ pos: hit, count: 40, colors: ['#f3dcae', '#e8c48a', '#fffaf0'], speed: [1, 4], size: [0.03, 0.07], life: [0.8, 1.6], shape: 1, gravity: -9 });
     this.comics.push({ p: hp, text: pick(['SLICE!', 'SHNK!', 'ZWING!']), age: 0, rot: rand(-0.25, 0.25), color: pick(['#ff4d8b', '#38c8ff', '#e8b94a']) });
-    this.society?.event(`${c.name} was sliced in half by the human's light blade`);
+    this.society?.event(`${c.name} was sliced in half by the human's light blade`, `آدم ${c.name} را با شمشیر نوری نصف کرد`);
     this.remove(c, true);
     this.startSlowmo();
     this.sliceCooldown = 0.8;
@@ -967,6 +971,8 @@ export class App {
     this.startSlowmo();
     this.sliceCooldown = 1;
   }
+  readonly crowd = new Crowd(this.vision);
+
   private tickBody(dt: number, t: number) {
     this.personT -= dt;
     if (this.personT <= 0) {
@@ -974,17 +980,19 @@ export class App {
       if (this.body.simBody) this.body.setPersonMask(null, this.vp);
       else if (this.source.kind === 'camera') {
         this.vision.pumpPerson(this.source.el);
-        this.vision.pumpFace(this.source.el);
         this.body.setPersonMask(this.vision.personMask, this.vp);
       }
     }
-    this.body.look = { src: this.source.kind === 'camera' ? this.source.el : null, face: this.vision.face, vw: this.source.width, vh: this.source.height };
+    this.body.look = { src: this.source.kind === 'camera' ? this.source.el : null, face: null, vw: this.source.width, vh: this.source.height };
+    this.body.hold = !this.crowd.ready;
     this.body.update(dt, this.blow > 0.2 ? this.blow : 0);
-    this.stage.render(t, false);
+    this.crowd.update(this.body.world.critters, this.body.cell, this.stage, this.body.look, this.body.world.speed, dt);
+    this.body.draw(this.stage.beginLevel(), t);
+    this.stage.renderLevel(t, this.crowd.scene);
     this.overlay.clear();
-    this.body.draw(this.overlay.g, t);
+    this.body.drawTop(this.overlay.g);
     this.hud.showBlow(false);
-    this.hud.setHint('body', tr('bodyHint'), this.sim ? tr('demoKeys') : '', 'mint');
+    this.hud.setHint(this.crowd.ready ? 'body' : 'bodyLook', this.crowd.ready ? tr('bodyHint') : tr('bodyLook'), this.sim ? tr('demoKeys') : '', 'mint');
   }
 
   private updateHint(dt: number) {

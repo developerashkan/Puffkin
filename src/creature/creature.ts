@@ -8,14 +8,6 @@ import { Limb } from './limbs';
 import { makeName } from './names';
 import { identityOf, type Hobby, type Identity } from './identity';
 
-const usedNames = new Set<string>();
-function nameFor(id: Identity) {
-  const free = id.names.filter((n) => !usedNames.has(n));
-  const n = free.length ? free[Math.floor(Math.random() * free.length)] : makeName();
-  usedNames.add(n);
-  return n;
-}
-
 export type CreatureState = 'sticker' | 'standing' | 'alive' | 'grabbed' | 'flying' | 'dizzy' | 'recover' | 'dead';
 
 export interface CreatureSpec {
@@ -88,7 +80,10 @@ const STAND_TIME = 0.75;
 
 export class Creature {
   readonly id = NEXT_ID++;
-  readonly name: string;
+  /** A stand-in until the creature names itself. */
+  name = makeName();
+  /** Pastimes it chose for itself (else the ones its body suggests). */
+  likes: Hobby[] = [];
   /** Who it is, from what the object is: shape, persona, voice and pastimes. */
   readonly identity: Identity;
   /** Current pastime (emote 'hobby'). */
@@ -186,7 +181,6 @@ export class Creature {
     this.spec = spec;
     this.hooks = hooks;
     this.identity = identityOf(spec.label);
-    this.name = nameFor(this.identity);
     this.color = spec.color.clone();
     this.shape = spec.body;
     this.anatomy = spec.body.anatomy;
@@ -1027,7 +1021,7 @@ export class Creature {
 
   /** Do something this kind of object enjoys. */
   startHobby(h?: Hobby) {
-    const list = this.identity.hobbies;
+    const list = this.likes.length ? this.likes : this.identity.hobbies;
     this.hobby = h ?? list[Math.floor(Math.random() * list.length)];
     this.hobbyT = 0; this.hobbyBeat = 0;
     this.walking = false;

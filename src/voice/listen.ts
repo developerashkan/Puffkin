@@ -60,15 +60,15 @@ export class Listener {
       if (speaking) { this.spoke = true; this.silentT = 0; } else this.silentT += dt;
       const total = this.chunks.length * 4096 / this.rate;
       // a short pause ends the turn, so the answer comes sooner
-      if ((this.spoke && this.silentT > 0.75) || total > 9) this.onAutoStop();
+      if ((this.spoke && this.silentT > 0.9) || total > 9) this.onAutoStop();
     };
     source.connect(node);
     node.connect(ctx.destination); // ScriptProcessor needs a sink; it outputs silence
     this.node = node;
   }
 
-  /** Stop and transcribe (language auto-detected between Persian and English). Null if nothing was said. */
-  async stop(fallback: 'english' | 'persian'): Promise<string | null> {
+  /** Stop and transcribe in the language the app is set to. Null if nothing was said. */
+  async stop(language: 'english' | 'persian'): Promise<string | null> {
     if (!this.recording) return null;
     this.recording = false;
     this.node?.disconnect();
@@ -81,7 +81,7 @@ export class Listener {
     // normalise quiet recordings so Whisper hears them
     let mx = 0; for (let i = 0; i < pcm.length; i++) mx = Math.max(mx, Math.abs(pcm[i]));
     if (mx > 0 && mx < 0.5) { const g = Math.min(20, 0.7 / mx); for (let i = 0; i < pcm.length; i++) pcm[i] *= g; }
-    const r = await this.call({ type: 'transcribe', audio: pcm, language: 'auto', fallback }, [pcm.buffer]) as { text?: string; error?: string; lang?: string };
+    const r = await this.call({ type: 'transcribe', audio: pcm, language }, [pcm.buffer]) as { text?: string; error?: string; lang?: string };
     if (r.error) { this.error = r.error; return null; }
     this.lastLang = r.lang === 'fa' ? 'fa' : 'en';
     const t = (r.text ?? '').trim();

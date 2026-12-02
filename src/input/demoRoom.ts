@@ -234,7 +234,7 @@ export function renderDemoRoom(width = 1280, height = 720): { canvas: HTMLCanvas
   face.position.set(0, 0.052, 0.0052); watch.add(face);
   const strap = new THREE.Mesh(new THREE.TorusGeometry(0.03, 0.006, 16, 64), new THREE.MeshStandardMaterial({ color: 0x5a3a26, roughness: 0.6 }));
   // the strap loops behind the case (as on a shop stand), so the dial faces the camera unblocked
-  strap.scale.set(1, 1.05, 0.62); strap.rotation.y = Math.PI / 2; strap.position.set(0, 0.04, -0.03); watch.add(strap);
+  strap.scale.set(1, 1.05, 0.62); strap.rotation.y = Math.PI / 2; strap.position.set(0, 0.04, -0.042); watch.add(strap);
   watch.rotation.y = -0.2; watch.scale.setScalar(1.9);
   place('watch', watch, 0.29, 0.17, 0.1);
 

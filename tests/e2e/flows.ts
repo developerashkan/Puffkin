@@ -243,11 +243,13 @@ export async function punchSmashes(id: number) {
 export async function societyLeftAlone() {
   const a = app();
   const prompts: string[] = [];
-  const realLlm = { status: a.llm.status, model: a.llm.model, chat: a.llm.chat };
+  const realLlm = { status: a.llm.status, model: a.llm.model, json: a.llm.json };
   a.llm.status = 'ok'; a.llm.model = 'test';
-  a.llm.chat = async (msgs: { role: string; content: string }[]) => {
-    prompts.push(msgs[0].content + ' || ' + msgs[msgs.length - 1].content);
-    return 'Line ' + prompts.length;
+  a.llm.json = async (msgs: { role: string; content: string }[], schema: any) => {
+    prompts.push(msgs[0].content);
+    const p = schema.properties, n = prompts.length;
+    return p.name ? { name: `N${n}`, character: 'someone', wish: 'a thing', talks: 'plainly', voice: p.voice.enum[n % 8], loves: [] }
+      : p.do ? { do: ['build', 'explore', 'talk_to_friend', 'play'][n % 4], to: p.to.enum[1] ?? '', say: `Line ${n} here` } : { say: `Line ${n} here`, done: n % 3 === 0 };
   };
   try {
     // a society needs at least two members
@@ -272,7 +274,7 @@ export async function societyLeftAlone() {
       thoughts: [...thoughts], llmCalls: prompts.length, maxBubbles: bubbles, samplePrompt: prompts[0]?.slice(0, 400),
     };
   } finally {
-    a.llm.status = realLlm.status; a.llm.model = realLlm.model; a.llm.chat = realLlm.chat;
+    a.llm.status = realLlm.status; a.llm.model = realLlm.model; a.llm.json = realLlm.json;
   }
 }
 

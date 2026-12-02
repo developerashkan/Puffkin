@@ -4,7 +4,7 @@ import type { Sfx } from '../audio/sfx';
 import { t as tr } from '../ui/i18n';
 import { rand } from '../util/math';
 import { css } from '../ui/theme';
-import { MiniMe, type Look } from './miniMe';
+import type { Look } from '../mini/crowd';
 
 interface P2 { x: number; y: number; vx: number; vy: number; life: number; max: number; color: string; size: number }
 
@@ -30,7 +30,9 @@ export class BodyMode {
   /** Simulation override: display px → is body. */
   simBody: ((x: number, y: number) => boolean) | null = null;
   private sw = 1; private sh = 1;
-  readonly mini = new MiniMe();
+  /** Waiting for the first scan of the player. */
+  hold = false;
+  private maskCv = document.createElement('canvas');
   /** Camera frame + face box for the mini-me critters (set by the app every frame). */
   look: Look = { src: null, face: null, vw: 1280, vh: 720 };
 
@@ -67,7 +69,6 @@ export class BodyMode {
 
   update(dt: number, wind: number) {
     const w = this.world;
-    this.mini.update(this.look, dt);
     if (this.banner) {
       this.bannerT -= dt;
       if (this.bannerT <= 0) {
@@ -81,6 +82,8 @@ export class BodyMode {
       this.bannerT = 2.6;
       if (won) this.sfx.wake();
     }
+    // nobody sets off before the minis look like you
+    if (this.hold) return;
     w.step(dt, wind);
     const c = this.cell;
     for (const e of w.events) {
@@ -104,13 +107,26 @@ export class BodyMode {
   draw(g: CanvasRenderingContext2D, t: number) {
     const w = this.world, c = this.cell, W = w.W, H = w.H;
     // your body: translucent mint with a bright rim
-    g.fillStyle = 'rgba(164,212,197,0.38)';
-    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (w.body[y * W + x]) g.fillRect(x * c, y * c, c + 0.5, c + 0.5);
-    g.fillStyle = 'rgba(255,250,240,0.9)';
-    for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
-      const i = y * W + x;
-      if (w.body[i] && (!w.body[i - W] || !w.body[i - 1] || !w.body[i + 1])) g.fillRect(x * c, y * c, c + 0.5, Math.max(2, c * 0.3));
+    // (one smooth layer instead of a grid of squares)
+    const mc = this.maskCv;
+    if (mc.width !== W || mc.height !== H) { mc.width = W; mc.height = H; }
+    const mg = mc.getContext('2d')!, im = mg.createImageData(W, H);
+    for (let i = 0; i < W * H; i++) if (w.body[i]) { im.data[i * 4] = 164; im.data[i * 4 + 1] = 212; im.data[i * 4 + 2] = 197; im.data[i * 4 + 3] = 70; }
+    mg.putImageData(im, 0, 0);
+    g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+    g.drawImage(mc, 0, 0, W * c, H * c);
+    // a bright edge along everything they can stand on
+    g.strokeStyle = 'rgba(255,250,240,0.85)'; g.lineWidth = Math.max(2, c * 0.28); g.lineCap = g.lineJoin = 'round';
+    g.beginPath();
+    let py = -9;
+    for (let x = 0; x < W; x++) {
+      let top = -1;
+      for (let y = 1; y < H; y++) if (w.body[y * W + x]) { top = y; break; }
+      if (top < 0) { py = -9; continue; }
+      if (py < 0 || Math.abs(top - py) > 6) g.moveTo((x + 0.5) * c, top * c); else g.lineTo((x + 0.5) * c, top * c);
+      py = top;
     }
+    g.stroke();
     // terrain
     for (let x = 0; x < W; x++) {
       let top = -1;
@@ -141,13 +157,12 @@ export class BodyMode {
       g.ellipse(ex, ey, (e.x1 - e.x0) * c * (0.45 - k * 0.1), (e.y1 - e.y0) * c * (0.5 - k * 0.1), 0, t * (2 + k), t * (2 + k) + Math.PI * 1.4);
       g.stroke();
     }
-    // critters: little versions of you (your live face, your shirt)
-    for (const cr of w.critters) {
-      if (cr.state === 'dead') continue;
-      const alpha = cr.state === 'saved' ? Math.max(0, 1 - cr.t * 2) : 1;
-      if (alpha <= 0) continue;
-      this.mini.draw(g, cr, cr.x * c, cr.y * c, c, alpha);
-    }    for (const p of this.parts) {
+  }
+
+  /** Over the 3D minis: sparks, score, banners. */
+  drawTop(g: CanvasRenderingContext2D) {
+    const w = this.world;
+    for (const p of this.parts) {
       g.globalAlpha = Math.max(0, p.life / p.max);
       g.fillStyle = p.color;
       g.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);

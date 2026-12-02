@@ -28,8 +28,8 @@ for (const f of files) {
 }
 console.log(`[puffkin] whisper-${size} ready in public/models`);
 
-// Persian neural voice (Piper, ~63 MB): the creatures answer in clear Persian
-const VOICE = 'fa_IR-gyro-medium';
+// Persian neural voices (Piper, ~63 MB each): the creatures answer in clear Persian
+for (const VOICE of ['fa_IR-gyro-medium', 'fa_IR-amir-medium', 'fa_IR-ganji-medium']) {
 const [lang, rest] = VOICE.split('-');
 const vdir = `${lang.split('_')[0]}/${lang}/${rest}/${VOICE.split('-')[2]}`;
 for (const ext of ['.onnx.json', '.onnx']) {
@@ -41,4 +41,5 @@ for (const ext of ['.onnx.json', '.onnx']) {
   await finished(Readable.fromWeb(res.body).pipe(createWriteStream(out)));
   console.log('got ', VOICE + ext);
 }
-console.log('[puffkin] Persian voice ready in public/models/piper');
+}
+console.log('[puffkin] Persian voices ready in public/models/piper');

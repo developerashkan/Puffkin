@@ -121,31 +121,55 @@ export function inflate(contourIn: readonly V2[], opts: InflateOptions): Inflate
   const circ = (t: number) => { const u = Math.min(1, Math.max(0, t)); return Math.sqrt(Math.max(0, 1 - (1 - u) * (1 - u))); };
   const maxDim = Math.max(maxX - minX, maxY - minY);
 
-  // horizontal extent of the material around (x, y): the scanline run containing x
   const edges: [V2, V2][] = [];
   for (const l of loops) for (let i = 0; i < l.length; i++) edges.push([l[i], l[(i + 1) % l.length]]);
-  const rowRun = (x: number, y: number) => {
-    const xs: number[] = [];
-    for (const [a, b] of edges) {
-      if ((a.y > y) === (b.y > y)) continue;
-      xs.push(a.x + ((y - a.y) / (b.y - a.y)) * (b.x - a.x));
+  // A cylinder's body: at each height the widest run, cleaned of whatever sticks out of it (a
+  // handle merges with the wall where it is attached, which must not make the mug wider there).
+  const ROWS = 64;
+  let cyl: { a: Float32Array; b: Float32Array; R: number } | null = null;
+  if (kind === 'cylinder') {
+    const ra = new Float32Array(ROWS), rb = new Float32Array(ROWS);
+    for (let k = 0; k < ROWS; k++) {
+      const y = minY + ((k + 0.5) / ROWS) * (maxY - minY), xs: number[] = [];
+      for (const [a, b] of edges) if ((a.y > y) !== (b.y > y)) xs.push(a.x + ((y - a.y) / (b.y - a.y)) * (b.x - a.x));
+      xs.sort((p, q) => p - q);
+      let w = 0; ra[k] = rb[k] = (minX + maxX) / 2;
+      for (let i = 0; i + 1 < xs.length; i += 2) if (xs[i + 1] - xs[i] > w) { w = xs[i + 1] - xs[i]; ra[k] = xs[i]; rb[k] = xs[i + 1]; }
     }
-    xs.sort((p, q) => p - q);
-    for (let i = 0; i + 1 < xs.length; i += 2) if (x >= xs[i] && x <= xs[i + 1]) return { a: xs[i], b: xs[i + 1] };
-    return null;
-  };
+    // straight walls: a robust line through each side (the handle's rows are outliers)
+    const line = (v: Float32Array) => {
+      let best = { c: Infinity, p: v[ROWS >> 1], q: v[ROWS >> 1] };
+      for (let i = 4; i < ROWS - 4; i += 3) for (let j = i + 12; j < ROWS - 4; j += 3) {
+        const sl = (v[j] - v[i]) / (j - i), p = v[i] - sl * i; let c = 0;
+        for (let k = 4; k < ROWS - 4; k++) c += Math.min(0.06 * maxDim, Math.abs(v[k] - (p + sl * k)));
+        if (c < best.c) best = { c, p, q: sl };
+      }
+      return best;
+    };
+    const la = line(ra), lb = line(rb), tol = maxDim * 0.035;
+    for (let k = 0; k < ROWS; k++) {
+      const wa = la.p + la.q * k, wb = lb.p + lb.q * k;
+      // follow a real narrowing (a bottle's neck), ignore widening
+      ra[k] = ra[k] < wa + tol ? wa : ra[k]; rb[k] = rb[k] > wb - tol ? wb : rb[k];
+    }
+    for (let it = 0; it < 3; it++) for (const v of [ra, rb]) { const c = v.slice(); for (let k = 1; k < ROWS - 1; k++) v[k] = (c[k - 1] + 2 * c[k] + c[k + 1]) / 4; }
+    let Rm = 0; for (let k = 0; k < ROWS; k++) Rm = Math.max(Rm, (rb[k] - ra[k]) / 2);
+    cyl = { a: ra, b: rb, R: Rm };
+  }
   /** Absolute front height above z = 0 at (x, y), d = distance to the outline. */
   const relW = (x: number, y: number) => (opts.relief ? 0.45 + 0.75 * Math.max(0, Math.min(1, opts.relief(x, y))) : 1);
   const absHeight = (x: number, y: number, d: number): number => {
     if (d <= 0) return 0;
     switch (kind) {
       case 'cylinder': {
-        // round across each row (a cylinder seen from the side); top and bottom rims rounded off
-        const run = rowRun(x, y);
-        if (!run) return profile(d) * R * roundness;
-        const r = (run.b - run.a) / 2, u = (x - (run.a + run.b) / 2) / Math.max(1e-6, r);
-        const across = r * Math.sqrt(Math.max(0, 1 - u * u));
-        return Math.min(across, r) * circ(d / Math.max(1e-6, Math.min(r * 0.45, R * 0.6)));
+        // round across the body, upright walls, softly rounded rims; what sticks out is a tube
+        const t = Math.max(0, Math.min(ROWS - 1.001, ((y - minY) / (maxY - minY)) * ROWS - 0.5)), k = Math.floor(t), f = t - k;
+        const xa = cyl!.a[k] * (1 - f) + cyl!.a[k + 1] * f, xb = cyl!.b[k] * (1 - f) + cyl!.b[k + 1] * f;
+        const r = Math.max(1e-6, (xb - xa) / 2), u = (x - (xa + xb) / 2) / r;
+        const body = Math.abs(u) < 1 ? r * Math.sqrt(1 - u * u) : 0;
+        const rim = circ(Math.min(y - minY, maxY - y) / Math.max(1e-6, cyl!.R * 0.16));
+        const tube = circ(d / Math.max(1e-6, Math.min(R, cyl!.R * 0.3))) * Math.min(R, cyl!.R * 0.3);
+        return Math.max(body * (0.55 + 0.45 * rim) * Math.min(1, d / (rimStep * 0.25)), Math.abs(u) > 0.97 ? Math.min(tube, d * 1.4) : 0, Math.min(d, tube) * 0.5);
       }
       case 'slab': {
         // flat faces, softly bevelled edges; thin like the real thing but still a body

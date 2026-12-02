@@ -3,7 +3,9 @@ import { identityOf } from '../src/creature/identity';
 import { inflate } from '../src/creature/inflate';
 import { carveHoles, type BinMask } from '../src/creature/contour';
 import { outlineShape, pullPushFill, rasterHands, rasterLoops } from '../src/vision/buildCore';
-import { rankVoices } from '../src/voice/tts';
+import { CAST, rankVoices } from '../src/voice/tts';
+import { inLanguage, splitSentences, tidy } from '../src/voice/llm';
+import { footAt, legIK } from '../src/mini/gait';
 
 const rect = (w: number, h: number) => [{ x: -w / 2, y: -h / 2 }, { x: w / 2, y: -h / 2 }, { x: w / 2, y: h / 2 }, { x: -w / 2, y: h / 2 }];
 const resampled = (pts: { x: number; y: number }[], n: number) => {
@@ -28,12 +30,9 @@ describe('identity', () => {
     expect(identityOf('duck toy').kind).toBe('toy');
     expect(identityOf('hatchet').kind).toBe('generic');
   });
-  it('gives every kind quick, natural voice settings', () => {
-    for (const l of ['coffee mug', 'wristwatch', 'cellular telephone', 'apple', 'book jacket', 'xyz']) {
-      const v = identityOf(l).voice;
-      expect(v.rate).toBeGreaterThanOrEqual(1.05);
-      expect(v.pitch).toBeLessThanOrEqual(1.25);
-    }
+  it('says what a thing is, never who it is', () => {
+    for (const l of ['coffee mug', 'wristwatch', 'cellular telephone', 'xyz']) expect(Object.keys(identityOf(l)).some((k) => /persona|name|voice|character/i.test(k))).toBe(false);
+    expect(identityOf('coffee mug').nounFa).toBe('ماگ');
   });
 });
 
@@ -129,5 +128,38 @@ describe('voices', () => {
     expect(r[0]).toBe('Samantha');
     expect(r).not.toContain('Bells');
     expect(r).not.toContain('Good News');
+  });
+});
+
+describe('language', () => {
+  it('Persian mode accepts only Persian', () => {
+    expect(inLanguage('سلام! حالت چطوره؟', 'fa')).toBe(true);
+    expect(inLanguage('Hello there my friend', 'fa')).toBe(false);
+    expect(inLanguage('خب let me tell you something about coffee', 'fa')).toBe(false);
+    expect(inLanguage('سلام 你好', 'fa')).toBe(false);
+    expect(inLanguage('گوشی‌ام Wi-Fi ندارد، خیلی بد است واقعا', 'fa')).toBe(true);
+  });
+  it('speaks only what should be spoken', () => {
+    expect(tidy('<think>hmm</think>*می‌خندد* سلام! 😀')).toBe('سلام!');
+    expect(splitSentences('سلام! خوبی؟ من خوبم.')).toEqual(['سلام!', 'خوبی؟', 'من خوبم.']);
+  });
+});
+
+describe('voice cast', () => {
+  it('no two voices share speaker and size, and the pace is normal', () => {
+    expect(new Set(CAST.map((c) => `${c.fa}${c.size}`)).size).toBe(CAST.length);
+    for (const c of CAST) { expect(c.pace).toBeGreaterThanOrEqual(0.9); expect(c.pace).toBeLessThanOrEqual(1.05); }
+  });
+});
+
+describe('walking', () => {
+  it('a planted foot moves back exactly as the body moves forward', () => {
+    const D = 0.5;
+    for (let p = 0.02; p < 0.55; p += 0.05) expect(footAt(p, D, 0.05).z - footAt(p + 0.02, D, 0.05).z).toBeCloseTo(0.02 * D, 6);
+  });
+  it('leg IK puts the ankle where asked', () => {
+    const { hip, knee } = legIK(0.1, 0.3, 0.18, 0.175);
+    const z = 0.18 * Math.sin(hip) + 0.175 * Math.sin(hip - knee), h = 0.18 * Math.cos(hip) + 0.175 * Math.cos(hip - knee);
+    expect(z).toBeCloseTo(0.1, 5); expect(h).toBeCloseTo(0.3, 5);
   });
 });

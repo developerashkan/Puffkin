@@ -11,3 +11,4 @@ public/models/whisper-*/
 # Persian neural voice + phonemizer (scripts/fetch-voice.mjs, scripts/copy-wasm.mjs)
 public/models/piper/
 public/piper/
+harness/out/

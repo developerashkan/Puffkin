@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-import { FaceDetector, FilesetResolver, HandLandmarker, ImageClassifier, ImageSegmenter, InteractiveSegmenterLegacy } from '@mediapipe/tasks-vision';
+import { FaceDetector, FaceLandmarker, FilesetResolver, HandLandmarker, ImageClassifier, ImageSegmenter, InteractiveSegmenterLegacy } from '@mediapipe/tasks-vision';
 import { buildFromCut, type BuildPayload } from './buildCore';
 import { bodyTransfer } from '../creature/body';
 import { Depth } from './depth';
@@ -18,6 +18,8 @@ let cutter: InteractiveSegmenterLegacy | undefined;
 let person: ImageSegmenter | undefined;
 let face: FaceDetector | undefined;
 let classifier: ImageClassifier | undefined;
+let mesh: FaceLandmarker | undefined;
+let cutPerson: ImageSegmenter | undefined;
 const depth = new Depth();
 const clip = new Clip();
 const scratch = new OffscreenCanvas(4, 4);
@@ -55,7 +57,7 @@ function warmImage(): OffscreenCanvas {
   return c;
 }
 
-async function init(want: { hands: boolean; person: boolean; face: boolean }) {
+async function init(want: { hands: boolean; person: boolean; face: boolean; mesh?: boolean }) {
   fs ??= await FilesetResolver.forVisionTasks(`${base}wasm`, true);
   const warm = warmImage();
   const t0 = performance.now();
@@ -95,6 +97,14 @@ async function init(want: { hands: boolean; person: boolean; face: boolean }) {
       baseOptions: { modelAssetPath: `${base}models/blaze_face_short_range.tflite`, delegate }, runningMode: 'VIDEO', minDetectionConfidence: 0.5,
     }));
     face.detectForVideo(warm, 1);
+  }
+  if (want.mesh && !mesh) {
+    mesh = await withDelegate('mesh', (delegate) => FaceLandmarker.createFromOptions(fs, {
+      baseOptions: { modelAssetPath: `${base}models/face_landmarker.task`, delegate }, runningMode: 'IMAGE', numFaces: 1,
+    }));
+    cutPerson = await withDelegate('cutPerson', (delegate) => ImageSegmenter.createFromOptions(fs, {
+      baseOptions: { modelAssetPath: `${base}models/selfie_segmenter.tflite`, delegate }, runningMode: 'IMAGE', outputConfidenceMasks: true, outputCategoryMask: false,
+    }));
   }
   return { delegates, warmMs: Math.round(performance.now() - t0) };
 }
@@ -161,6 +171,22 @@ self.onmessage = async (e: MessageEvent) => {
         bm.close();
         const best = r?.detections.sort((a, b) => (b.categories[0]?.score ?? 0) - (a.categories[0]?.score ?? 0))[0]?.boundingBox;
         post({ id: m.id, box: best ? { x: best.originX / W, y: best.originY / H, w: best.width / W, h: best.height / H } : null });
+        break;
+      }
+      case 'mesh': {
+        // the player's face surface; with `scan`, also a sharp person mask of the head and chest
+        const bm: ImageBitmap = m.bitmap;
+        const r = mesh ? mesh.detect(bm) : null;
+        const lm = r?.faceLandmarks?.[0];
+        let mask: { w: number; h: number; data: Float32Array } | null = null;
+        if (lm && m.scan && cutPerson) {
+          const q = cutPerson.segment(bm);
+          const mk = q.confidenceMasks?.[0];
+          if (mk) mask = { w: mk.width, h: mk.height, data: new Float32Array(mk.getAsFloat32Array()) };
+          q.close();
+        }
+        bm.close();
+        post({ id: m.id, lm: lm ? lm.flatMap((p) => [p.x, p.y, p.z]) : null, mask }, mask ? [mask.data.buffer] : []);
         break;
       }
       case 'build': {

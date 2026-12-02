@@ -42,6 +42,34 @@ export function outlineShape(outer: V2[], holes: V2[][]): { shape: 'cylinder' | 
   return { shape: 'blob', rect, circ };
 }
 
+/** Rounded rectangle around a nearly rectangular outline (same number of points), or null. */
+export function fitRect(outer: V2[]): V2[] | null {
+  const area = Math.abs(polygonArea(outer));
+  let best: { a: number; c: number; s: number; x0: number; x1: number; y0: number; y1: number } | null = null;
+  for (let deg = 0; deg < 90; deg += 1) {
+    const c = Math.cos((deg * Math.PI) / 180), s = Math.sin((deg * Math.PI) / 180);
+    const us = outer.map((p) => p.x * c + p.y * s).sort((a, b) => a - b), vs = outer.map((p) => -p.x * s + p.y * c).sort((a, b) => a - b);
+    const n = us.length, k = Math.floor(n * 0.03); // a few stray points don't move a side
+    const x0 = us[k], x1 = us[n - 1 - k], y0 = vs[k], y1 = vs[n - 1 - k], A = (x1 - x0) * (y1 - y0);
+    if (!best || A < best.a) best = { a: A, c, s, x0, x1, y0, y1 };
+  }
+  if (!best || area / best.a < 0.86 || area / best.a > 1.12) return null;
+  const w = best.x1 - best.x0, h = best.y1 - best.y0, r = Math.min(w, h) * 0.1;
+  const path: V2[] = [];
+  const corner = (cx: number, cy: number, a0: number) => { for (let k = 0; k <= 6; k++) { const a = a0 + ((k / 6) * Math.PI) / 2; path.push({ x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r }); } };
+  corner(best.x1 - r, best.y1 - r, 0); corner(best.x0 + r, best.y1 - r, Math.PI / 2); corner(best.x0 + r, best.y0 + r, Math.PI); corner(best.x1 - r, best.y0 + r, -Math.PI / 2);
+  let L = 0; const seg = path.map((p, i) => { const q = path[(i + 1) % path.length], l = Math.hypot(q.x - p.x, q.y - p.y); L += l; return l; });
+  const out: V2[] = []; let i = 0, acc = 0;
+  for (let k = 0; k < outer.length; k++) {
+    const t = (k / outer.length) * L;
+    while (acc + seg[i] < t) { acc += seg[i]; i = (i + 1) % path.length; }
+    const f = (t - acc) / Math.max(1e-6, seg[i]), p = path[i], q = path[(i + 1) % path.length];
+    const u = p.x + (q.x - p.x) * f, v = p.y + (q.y - p.y) * f;
+    out.push({ x: u * best.c - v * best.s, y: u * best.s + v * best.c });
+  }
+  return Math.sign(polygonArea(out)) === Math.sign(polygonArea(outer)) ? out : out.reverse();
+}
+
 /** Even-odd fill of closed loops (raw px) into a crop-sized mask. */
 export function rasterLoops(loops: V2[][], x0: number, y0: number, w: number, h: number): Uint8Array {
   const out = new Uint8Array(w * h);
@@ -426,6 +454,11 @@ export async function buildFromCut(req: BuildRequest): Promise<BuildPayload> {
   }
   let ident = identityOf(label);
   if (ident.kind === 'generic') ident = { ...ident, shape: outlineShape(rawPts, holesRaw).shape };
+  // a phone or a book has straight edges: a ragged cut-out of a clear rectangle becomes one
+  if (ident.shape === 'slab' && holesRaw.length === 0) {
+    const r = fitRect(rawPts);
+    if (r) { for (let i = 0; i < rawPts.length; i++) rawPts[i] = r[i]; }
+  }
 
   // outline → world, centred; size reached by growing during inflation
   const toWorld = (p: V2) => ({ x: map.ax * p.x + map.bx, y: map.ay * p.y + map.by });

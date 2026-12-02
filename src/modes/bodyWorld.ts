@@ -127,7 +127,8 @@ export class BodyWorld {
         while (climb <= 3 && this.solid(front, Math.floor(c.y) - climb)) climb++;
         if (climb > 3) c.dir = (c.dir === 1 ? -1 : 1);
         else { c.x = nx; c.y -= climb; }
-        c.stepPhase += dt * 14;
+        // distance walked: the walk cycle is driven by it, so planted feet never slide
+        c.stepPhase += climb > 3 ? 0 : Math.abs(c.dir * this.speed * dt + wind * 10 * dt);
       } else {
         c.state = 'fall';
         c.vy = Math.min(45, c.vy + this.gravity * dt);

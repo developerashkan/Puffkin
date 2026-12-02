@@ -11,8 +11,8 @@ type Any = any;
 interface VoiceCfg { espeak: { voice: string }; audio: { sample_rate: number }; inference: { noise_scale: number; length_scale: number; noise_w: number }; num_speakers?: number }
 
 let ready: Promise<void> | null = null;
-let session: ort.InferenceSession | null = null;
-let cfg: VoiceCfg | null = null;
+interface Loaded { session: ort.InferenceSession; cfg: VoiceCfg }
+const voices = new Map<string, Promise<Loaded>>();
 let factory: ((m: Any) => Promise<Any>) | null = null;
 let mod: Any = null;
 let onPrint: ((s: string) => void) | null = null;
@@ -27,7 +27,16 @@ async function newModule() {
   });
 }
 
-async function load(b: string, voice: string) {
+async function loadVoice(name: string): Promise<Loaded> {
+  const [cfg, model] = await Promise.all([
+    fetch(`${base}models/piper/${name}.onnx.json`).then((r) => { if (!r.ok) throw new Error(`voice ${name} missing`); return r.json() as Promise<VoiceCfg>; }),
+    fetch(`${base}models/piper/${name}.onnx`).then((r) => { if (!r.ok) throw new Error(`voice ${name} missing`); return r.arrayBuffer(); }),
+  ]);
+  return { cfg, session: await ort.InferenceSession.create(new Uint8Array(model), { executionProviders: ['wasm'], graphOptimizationLevel: 'all' }) };
+}
+const voice = (name: string) => { let v = voices.get(name); if (!v) { v = loadVoice(name); voices.set(name, v); } return v; };
+
+async function load(b: string) {
   base = b;
   ort.env.wasm.wasmPaths = `${b}ort/`;
   ort.env.wasm.numThreads = (self as Any).crossOriginIsolated ? Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1)) : 1;
@@ -35,13 +44,7 @@ async function load(b: string, voice: string) {
   const src = await (await fetch(`${b}piper/piper_phonemize.js`)).text();
   // the emscripten build is a classic script: evaluate it and take its factory
   factory = new Function('module', 'exports', 'define', `${src}\n;return createPiperPhonemize;`)(undefined, undefined, undefined);
-  const [c, model] = await Promise.all([
-    fetch(`${b}models/piper/${voice}.onnx.json`).then((r) => { if (!r.ok) throw new Error(`voice ${voice} missing`); return r.json(); }),
-    fetch(`${b}models/piper/${voice}.onnx`).then((r) => { if (!r.ok) throw new Error(`voice ${voice} missing`); return r.arrayBuffer(); }),
-    newModule(),
-  ]);
-  cfg = c;
-  session = await ort.InferenceSession.create(new Uint8Array(model), { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
+  await newModule();
 }
 
 function phonemize(text: string): Promise<number[]> {
@@ -49,7 +52,7 @@ function phonemize(text: string): Promise<number[]> {
     const to = setTimeout(() => rej(new Error('phonemizer timeout')), 4000);
     onPrint = (s) => { clearTimeout(to); onPrint = null; try { res(JSON.parse(s).phoneme_ids); } catch (e) { rej(e); } };
     try {
-      mod.callMain(['-l', cfg!.espeak.voice, '--input', JSON.stringify([{ text }]), '--espeak_data', '/espeak-ng-data']);
+      mod.callMain(['-l', 'fa', '--input', JSON.stringify([{ text }]), '--espeak_data', '/espeak-ng-data']);
     } catch (e) { clearTimeout(to); rej(e); }
   });
 }
@@ -61,25 +64,26 @@ export function normalizeFa(s: string) {
     .replace(/[«»"“”]/g, '').replace(/\s+/g, ' ').trim();
 }
 
-async function synth(text: string, speed: number): Promise<{ pcm: Float32Array; rate: number }> {
+async function synth(text: string, name: string, length: number): Promise<{ pcm: Float32Array; rate: number; phonemes: number }> {
+  const { session, cfg } = await voice(name);
   let ids: number[];
   try { ids = await phonemize(text); } catch { await newModule(); ids = await phonemize(text); }
-  const inf = cfg!.inference;
+  const inf = cfg.inference;
   const feeds: Record<string, ort.Tensor> = {
     input: new ort.Tensor('int64', BigInt64Array.from(ids.map((i) => BigInt(i))), [1, ids.length]),
     input_lengths: new ort.Tensor('int64', BigInt64Array.from([BigInt(ids.length)]), [1]),
-    // lower length_scale = faster speech; a touch less noise reads clearer
-    scales: new ort.Tensor('float32', Float32Array.from([inf.noise_scale * 0.9, inf.length_scale / speed, inf.noise_w * 0.9]), [3]),
+    // the voice's own liveliness (flattening it is what makes a voice sound robotic)
+    scales: new ort.Tensor('float32', Float32Array.from([Math.max(0.6, inf.noise_scale), inf.length_scale * length, Math.max(0.7, inf.noise_w)]), [3]),
   };
-  if ((cfg!.num_speakers ?? 1) > 1) feeds.sid = new ort.Tensor('int64', BigInt64Array.from([0n]), [1]);
-  const out = await session!.run(feeds);
+  if ((cfg.num_speakers ?? 1) > 1) feeds.sid = new ort.Tensor('int64', BigInt64Array.from([0n]), [1]);
+  const out = await session.run(feeds);
   const pcm = new Float32Array((out.output ?? Object.values(out)[0]).data as Float32Array);
   // trim the silent tails so replies start at once
   let a = 0, b = pcm.length - 1;
   while (a < b && Math.abs(pcm[a]) < 0.01) a++;
   while (b > a && Math.abs(pcm[b]) < 0.01) b--;
-  const r = cfg!.audio.sample_rate;
-  return { pcm: pcm.slice(Math.max(0, a - r * 0.02), Math.min(pcm.length, b + r * 0.06)), rate: r };
+  const r = cfg.audio.sample_rate;
+  return { pcm: pcm.slice(Math.max(0, a - r * 0.02), Math.min(pcm.length, b + r * 0.06)), rate: r, phonemes: ids.length };
 }
 
 const post = (m: unknown, t: Transferable[] = []) => (self as unknown as DedicatedWorkerGlobalScope).postMessage(m, t);
@@ -88,16 +92,18 @@ self.onmessage = async (e: MessageEvent) => {
   const m = e.data;
   try {
     if (m.type === 'init') {
-      ready ??= load(m.base, m.voice);
+      ready ??= load(m.base);
       await ready;
-      // warm up: the first run compiles kernels
-      await synth('سلام', 1);
+      // warm up: the first run compiles kernels; a voice that isn't on disk is simply left out
+      const have: string[] = [];
+      for (const v of m.voices as string[]) { try { await synth('سلام', v, 1); have.push(v); } catch { voices.delete(v); } if (have.length === 1 && have[0] === v) post({ first: true, voice: v }); else if (have.includes(v)) post({ more: true, voice: v }); }
+      if (!have.length) throw new Error('no Persian voice: run npm run fetch-voice');
       post({ id: m.id, ok: true, threads: ort.env.wasm.numThreads });
     } else if (m.type === 'speak') {
       if (!ready) throw new Error('not initialised');
       await ready;
       const t0 = performance.now();
-      const { pcm, rate } = await synth(normalizeFa(m.text), m.speed ?? 1);
+      const { pcm, rate } = await synth(normalizeFa(m.text), m.voice, m.length ?? 1);
       post({ id: m.id, pcm, rate, ms: performance.now() - t0 }, [pcm.buffer]);
     }
   } catch (err) {

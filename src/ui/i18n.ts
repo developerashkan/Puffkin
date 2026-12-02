@@ -29,6 +29,7 @@ const STR = {
   failSmall: { en: 'Too small — bring it closer.', fa: 'خیلی کوچک است؛ نزدیک‌تر بیاور.' },
   failBig: { en: 'Too big — move it back a little.', fa: 'خیلی بزرگ است؛ کمی عقب‌تر ببر.' },
   born: { en: 'Say hi to', fa: 'سلام کن به' },
+  bodyLook: { en: 'Look at the camera for a moment: your minis are being made…', fa: 'یک لحظه به دوربین نگاه کن؛ دارم آدمک‌های خودت را می‌سازم…' },
   bodyHint: { en: 'You are the level! Bridge the lava with your body. Blow to push them.', fa: 'تو خودِ مرحله‌ای! با بدنت روی گدازه پل بساز. فوت کن تا هلشان بدهی.' },
   saved: { en: 'Saved', fa: 'نجات' },
   lost: { en: 'Lost', fa: 'از دست رفته' },

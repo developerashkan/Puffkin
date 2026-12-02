@@ -14,7 +14,7 @@ uniform sampler2D tScene; uniform sampler2D tBg; uniform sampler2D tHole; unifor
 uniform vec2 uHoleRes; uniform vec2 uBgRes;
 uniform vec2 uRawA; uniform vec2 uRawB; uniform float uHasBg; uniform float uShowScene;
 uniform float uTime; uniform float uGrain; uniform vec2 uRes; uniform float uExposure;
-uniform float uSlow; uniform float uFlash;
+uniform float uSlow; uniform float uFlash; uniform sampler2D tLevel; uniform float uLevel;
 varying vec2 vUv;
 vec3 neutral(vec3 color){
   const float startCompression = 0.8 - 0.04; const float desaturation = 0.15;
@@ -72,13 +72,15 @@ void main(){
     }
   }
   vec3 col = bg;
+  if (uLevel > 0.5) { vec4 lv = texture2D(tLevel, vUv); col = mix(col, lv.rgb / max(lv.a, 0.001), lv.a); }
+  vec3 base = col;
   if (uShowScene > 0.5) {
     vec4 s = texture2D(tScene, vUv);
     vec3 lin = s.a > 0.0001 ? s.rgb / s.a : vec3(0.0);
     vec3 mapped = toSRGB(neutral(lin * uExposure));
     float occ = texture2D(tOcc, vUv).r;
     float a = clamp(s.a, 0.0, 1.0) * (1.0 - occ);
-    col = mix(bg, mapped, a);
+    col = mix(base, mapped, a);
   }
   float n = hash(vUv * uRes + fract(uTime * 7.13) * 91.7) - 0.5;
   col += n * uGrain;
@@ -182,7 +184,7 @@ export class Stage {
         uHoleRes: { value: new THREE.Vector2(4, 4) }, uBgRes: { value: new THREE.Vector2(1280, 720) },
         uRawA: { value: new THREE.Vector2() }, uRawB: { value: new THREE.Vector2(1, 1) }, uHasBg: { value: 0 }, uShowScene: { value: 1 },
         uTime: { value: 0 }, uGrain: { value: 0.035 }, uRes: { value: new THREE.Vector2(1, 1) }, uExposure: { value: 1 },
-        uSlow: { value: 0 }, uFlash: { value: 0 },
+        uSlow: { value: 0 }, uFlash: { value: 0 }, tLevel: { value: null }, uLevel: { value: 0 },
       },
     });
     const tri = new THREE.BufferGeometry();
@@ -330,6 +332,31 @@ export class Stage {
   setFx(slow: number, flash: number) {
     this.comp.uniforms.uSlow.value = slow;
     this.comp.uniforms.uFlash.value = flash;
+  }
+
+  /** A 2D layer between the video and the 3D (the body-mode level). */
+  readonly level = document.createElement('canvas');
+  private levelTex: THREE.CanvasTexture | null = null;
+  /** Level canvas cleared and scaled to display px, ready to draw on. */
+  beginLevel(): CanvasRenderingContext2D {
+    const k = 0.75, w = Math.max(2, Math.round(this.width * k)), h = Math.max(2, Math.round(this.height * k));
+    if (this.level.width !== w || this.level.height !== h) { this.level.width = w; this.level.height = h; this.levelTex?.dispose(); this.levelTex = null; }
+    const g = this.level.getContext('2d')!;
+    g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, w, h); g.setTransform(k, 0, 0, k, 0, 0);
+    return g;
+  }
+
+  /** Body mode: video, level, then a 3D scene of its own. */
+  renderLevel(time: number, scene: THREE.Scene) {
+    if (!this.levelTex) { this.levelTex = new THREE.CanvasTexture(this.level); this.levelTex.premultiplyAlpha = true; this.levelTex.generateMipmaps = false; this.levelTex.minFilter = THREE.LinearFilter; this.levelTex.colorSpace = THREE.NoColorSpace; }
+    this.levelTex.needsUpdate = true;
+    const u = this.comp.uniforms;
+    u.tLevel.value = this.levelTex; u.uLevel.value = 1; u.uShowScene.value = 1; u.uTime.value = time;
+    this.renderer.setRenderTarget(this.rt); this.renderer.setClearColor(0x000000, 0); this.renderer.clear();
+    this.renderer.render(scene, this.camera);
+    this.renderer.setRenderTarget(null);
+    this.renderer.render(this.compScene, this.compCam);
+    u.uLevel.value = 0;
   }
 
   render(time: number, showScene = true) {

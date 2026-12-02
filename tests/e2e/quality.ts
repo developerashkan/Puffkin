@@ -7,15 +7,9 @@
  *             into the skin (compared with the raw camera pixels the old pipeline used)
  * - identity  what each object is recognised as, and whether its 3D form matches (cylinder mug,
  *             flat phone/book, disc watch)
- * - voice     Persian neural voice: synthesis time, and intelligibility by round-trip through
- *             Whisper; English system voices never pick a singing novelty voice
- * - life      do creatures roam and do their own pastimes, with and without the human around
- * - talk      the reply flow: "Thinking…", no transcript on screen, a "…" over the creature,
- *             reply latency
+ * Voices and talking: harness/talk.mjs. The 3D minis: harness/avatar.mjs.
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { resampleTo16k } from '../../src/voice/listen';
-import { rankVoices, Voices } from '../../src/voice/tts';
 import { objectToLife, ready, sleep } from './flows';
 
 const P = () => (window as any).puffkin;
@@ -170,57 +164,6 @@ export async function identity() {
   return { ok: hits.length >= 4, matched: hits, toys: out };
 }
 
-// ---------------- voice ----------------
-
-const FA_LINES = [
-  'سلام! من یه لیوان قهوه‌ام، امروز خیلی خوشحالم.',
-  'ساعت دقیقا سه و ربعه، دیر نکنی!',
-  'باتریم داره تموم میشه، منو شارژ کن لطفا.',
-];
-const norm = (s: string) => s.replace(/ي/g, 'ی').replace(/ك/g, 'ک').replace(/[^؀-ۿa-z0-9]/gi, '').replace(/[ًٌٍَُِّْ]/g, '');
-function cer(ref: string, hyp: string) {
-  const a = norm(ref), b = norm(hyp);
-  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...new Array(b.length).fill(0)]);
-  for (let j = 1; j <= b.length; j++) d[0][j] = j;
-  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-  return d[a.length][b.length] / Math.max(1, a.length);
-}
-
-/** Persian neural voices: speed and intelligibility (synthesise → Whisper → character error rate). */
-export async function persianVoice(names = ['fa_IR-gyro-medium', 'fa_IR-amir-medium', 'fa_IR-reza_ibrahim-medium', 'fa_IR-ganji-medium'], speed = 1.12) {
-  const a = app();
-  for (let i = 0; i < 200 && a.listener.status !== 'ready'; i++) await sleep(300);
-  const res: Record<string, unknown> = {};
-  for (const name of names) {
-    const v = new Voices();
-    await v.initPiper(name);
-    if (v.piperStatus !== 'ready') { res[name] = { error: v.piperError }; v.dispose(); continue; }
-    let ms = 0, audioS = 0, err = 0;
-    const heard: string[] = [];
-    for (const line of FA_LINES) {
-      const s = await v.synthFa(line, speed);
-      if (!s) continue;
-      ms += v.lastSynthMs; audioS += s.pcm.length / s.rate;
-      const pcm = resampleTo16k([s.pcm], s.rate);
-      const r = await a.listener.call({ type: 'transcribe', audio: pcm, language: 'persian' }, [pcm.buffer]);
-      heard.push(String(r.text ?? ''));
-      err += cer(line, String(r.text ?? ''));
-    }
-    v.dispose(); // each test voice is its own worker with its own threads: never leave one running
-    res[name] = { cer: +(err / FA_LINES.length).toFixed(3), synthMsPerLine: Math.round(ms / FA_LINES.length), realtimeFactor: +(ms / 1000 / Math.max(0.01, audioS)).toFixed(2), secondsPerLine: +(audioS / FA_LINES.length).toFixed(2), heard };
-  }
-  return res;
-}
-
-/** English system voices: a Mac-like voice list never yields a singing novelty voice. */
-export function englishVoicePick() {
-  const mac = ['Bells', 'Cellos', 'Good News', 'Pipe Organ', 'Bad News', 'Bubbles', 'Zarvox', 'Samantha', 'Daniel', 'Karen', 'Fred', 'Albert', 'Jester', 'Trinoids', 'Superstar']
-    .map((name) => ({ name, lang: 'en-US', localService: true }));
-  const ranked = rankVoices(mac, 'en').map((v) => v.name);
-  const real = (speechSynthesis?.getVoices() ?? []).filter((v) => v.localService);
-  return { ok: ranked.length > 0 && ['Samantha', 'Daniel', 'Karen'].includes(ranked[0]) && !ranked.some((n) => /bells|cellos|news|organ|bubbles|zarvox|fred|albert|jester|trinoids|superstar/i.test(n)), ranked, thisMachine: rankVoices(real, 'en').slice(0, 3).map((v) => v.name) };
-}
-
 // ---------------- life ----------------
 
 /** Do creatures get around and do their own thing? (game time; hands away and hands present) */
@@ -247,63 +190,16 @@ export async function life(seconds = 40, withHand = false) {
   return { ok, withHand, idleShare: +(still / Math.max(1, samples)).toFixed(2), per };
 }
 
-// ---------------- talk ----------------
-
-/** Talking: Thinking…, nothing of what you said on screen, a "…" over the creature, quick reply. */
-export async function talk() {
-  const a = app();
-  if (!a.creatures.some((c: any) => c.alive && c.rb && !c.piece)) await objectToLife('mug');
-  for (let i = 0; i < 200 && a.listener.status !== 'ready'; i++) await sleep(300);
-  const real = { status: a.llm.status, model: a.llm.model, chat: a.llm.chat, stop: a.listener.stop, micOn: a.mic.enabled, micSrc: a.mic.source, start: a.listener.start };
-  let sawThinkingDots = false;
-  a.llm.status = 'ok'; a.llm.model = 'test';
-  a.llm.chat = async () => { sawThinkingDots = a.society.thinking.size > 0; await sleep(300); return 'Hello! I am busy sipping coffee.'; };
-  // the fixture sentence instead of the microphone
-  const buf = await (await fetch('/tests/fixtures/hello-mug.wav')).arrayBuffer();
-  const audio = await new OfflineAudioContext(1, 16000 * 5, 16000).decodeAudioData(buf);
-  a.listener.start = () => { a.listener.recording = true; };
-  a.listener.stop = async () => {
-    a.listener.recording = false;
-    const pcm = new Float32Array(audio.getChannelData(0));
-    const r = await a.listener.call({ type: 'transcribe', audio: pcm, language: 'auto', fallback: 'english' }, [pcm.buffer]);
-    a.listener.lastLang = r.lang === 'fa' ? 'fa' : 'en';
-    return String(r.text ?? '').trim() || null;
-  };
-  a.mic.enabled = true; a.mic.source = a.mic.source ?? ({} as any);
-  const toasts: string[] = [];
-  const realToast = a.hud.toast.bind(a.hud);
-  a.hud.toast = (s: string, d?: number) => { toasts.push(s); realToast(s, d); };
-  try {
-    const t0 = performance.now();
-    await a.talk(true);
-    await a.talk(false);
-    const total = Math.round(performance.now() - t0);
-    const shownWords = toasts.some((s) => /little mug|building/i.test(s));
-    const spoke = a.society.spoken[a.society.spoken.length - 1];
-    return {
-      ok: !shownWords && toasts.includes('Thinking…') && sawThinkingDots && !!spoke,
-      toasts, transcriptShown: shownWords, thinkingDots: sawThinkingDots,
-      sttMs: Math.round(a.lastSttMs), replyMs: Math.round(a.society.lastReplyMs), totalMs: total, lastLine: spoke?.text,
-    };
-  } finally {
-    a.llm.status = real.status; a.llm.model = real.model; a.llm.chat = real.chat; a.listener.stop = real.stop; a.listener.start = real.start; a.mic.enabled = real.micOn; a.mic.source = real.micSrc;
-    a.hud.toast = realToast;
-  }
-}
-
-export async function runQuality(opts: { voices?: boolean } = {}) {
+export async function runQuality() {
   const r: Record<string, unknown> = {};
   r.ready = await ready();
   r.isolated = (self as any).crossOriginIsolated;
   r.texture = {} as Record<string, unknown>;
   for (const k of ['mug', 'phone', 'watch', 'duck', 'books']) (r.texture as any)[k] = await texture(k);
   r.identity = await identity();
-  r.englishVoice = englishVoicePick();
-  if (opts.voices !== false) r.persianVoice = await persianVoice(['fa_IR-gyro-medium']);
   for (const k of ['mug', 'phone', 'watch']) if (!app().creatures.some((c: any) => c.identity?.kind === k)) await objectToLife(k);
   r.lifeAlone = await life(40, false);
   r.lifeWithHand = await life(30, true);
-  r.talk = await talk();
   r.lastError = P().state().lastError;
   return r;
 }

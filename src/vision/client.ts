@@ -43,7 +43,7 @@ export class VisionClient {
     });
   }
 
-  async init(want: { hands: boolean; person: boolean; face: boolean }) {
+  async init(want: { hands: boolean; person: boolean; face: boolean; mesh?: boolean }) {
     const base = new URL(import.meta.env.BASE_URL, location.href).href;
     const r = await this.call({ type: 'init', base, want });
     this.delegates = r.delegates; this.ready = true;
@@ -54,7 +54,7 @@ export class VisionClient {
   warmDepth() { return this.call({ type: 'depth-warm' }).then((r) => { this.depthStatus = r.depth; }); }
 
   /** Load more models later (e.g. person/face when body mode opens). */
-  want(want: { hands: boolean; person: boolean; face: boolean }) { return this.call({ type: 'want', want }).then((r) => { this.delegates = r.delegates; }); }
+  want(want: { hands: boolean; person: boolean; face: boolean; mesh?: boolean }) { return this.call({ type: 'want', want }).then((r) => { this.delegates = r.delegates; }); }
 
   private async bitmap(src: CanvasImageSource, resize?: { w: number; h: number }) {
     return resize
@@ -85,6 +85,14 @@ export class VisionClient {
     void this.bitmap(src, { w: 480, h: 270 }).then((bm) => this.call({ type: 'face', bitmap: bm, ts: performance.now() }, [bm]))
       .then((r) => { this.face = r.box; })
       .catch(() => {}).finally(() => { this.busy.face = false; });
+  }
+
+  private meshBusy = false;
+  /** Face surface of a frame (null while one is in flight). Landmarks are normalised to the bitmap. */
+  async mesh(bm: ImageBitmap, scan: boolean): Promise<{ lm: number[] | null; mask: { w: number; h: number; data: Float32Array } | null } | null> {
+    if (this.meshBusy) { bm.close(); return null; }
+    this.meshBusy = true;
+    try { return await this.call({ type: 'mesh', bitmap: bm, scan }, [bm]); } catch { return null; } finally { this.meshBusy = false; }
   }
 
   async build(src: CanvasImageSource, seed: V2, hands: { lm: V2[]; pointing: boolean }[], map: RawToWorld, holeScale: number, useDepth: boolean): Promise<BuildPayload> {

@@ -1,0 +1,150 @@
+{
+ "avatar": {
+  "backgroundLeak": [
+   0,
+   0.005
+  ],
+  "openEdgesLoops": [
+   0,
+   0
+  ],
+  "sharpEdges": [
+   0,
+   0.03
+  ],
+  "flippedEdges": [
+   0,
+   0.004
+  ],
+  "noseDepth": [
+   0.25,
+   0.9
+  ],
+  "headDepth": [
+   1.1,
+   1.9
+  ],
+  "headAspect0": [
+   0.6,
+   1.05
+  ],
+  "headAspect90": [
+   0.7,
+   1.2
+  ],
+  "likeness": [
+   0.9,
+   1
+  ],
+  "brightness": [
+   0.8,
+   1.2
+  ],
+  "footSlipPerStride": [
+   0,
+   0.05
+  ],
+  "footPenetration": [
+   -0.01,
+   0.015
+  ],
+  "footGap": [
+   -0.01,
+   0.015
+  ],
+  "lookOffTravelDeg": [
+   0,
+   35
+  ],
+  "lookOffViewerDeg": [
+   50,
+   130
+  ]
+ },
+ "live": {
+  "scanned": [
+   1,
+   1
+  ],
+  "minis": [
+   2,
+   12
+  ],
+  "expression": [
+   1,
+   1
+  ],
+  "quality": [
+   0.3,
+   1
+  ],
+  "errors": [
+   0,
+   0
+  ]
+ },
+ "voice": {
+  "voicesLoaded": [
+   3,
+   9
+  ],
+  "minVoiceDistance": [
+   1.2,
+   null
+  ],
+  "slowest": [
+   3.2,
+   null
+  ],
+  "fastest": [
+   null,
+   5.3
+  ],
+  "leastLively": [
+   1.5,
+   null
+  ]
+ },
+ "persian": {
+  "spokenLines": [
+   3,
+   null
+  ],
+  "englishSpoken": [
+   0,
+   0
+  ],
+  "englishPrompts": [
+   0,
+   0
+  ],
+  "englishRejected": [
+   1,
+   null
+  ],
+  "answered": [
+   1,
+   1
+  ],
+  "sttPersian": [
+   1,
+   1
+  ],
+  "modelIs4B": [
+   1,
+   1
+  ],
+  "unwrittenLines": [
+   0,
+   0
+  ],
+  "namedThemselves": [
+   2,
+   9
+  ],
+  "distinctVoices": [
+   2,
+   9
+  ]
+ }
+}
